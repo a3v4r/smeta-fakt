@@ -133,3 +133,20 @@ def test_decrease_refund(env):
     run(agent.tick())
     assert "вернули 4 100 ₽" in notify.last("client")[1]
     assert store.change(cid)["status"] == "refunded"
+
+
+@pytest.mark.parametrize("text,intent,code", [
+    ("а резец можно потом удалить?", "defer", "V031"),
+    ("давайте сложный зуб в следующий раз", "defer", "V032"),
+    ("антибиотик потом купим сами", "defer", "V070"),
+    ("Да, оплачу", "agree", None),
+    ("а зачем наркоз дольше?", "question", None),
+])
+def test_client_intent_rules(text, intent, code):
+    from app.agent import _intent_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    lines = [prices.line(c, 1) for c in ("V032", "V031", "V042", "V070")]
+    r = _intent_rules(text, lines, prices)
+    assert r["intent"] == intent
+    if code:
+        assert r["codes"] == [code]

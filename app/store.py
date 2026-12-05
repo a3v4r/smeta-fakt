@@ -109,8 +109,11 @@ class Store:
         self.db.commit()
 
     def estimate_by_client(self, chat_id: int) -> sqlite3.Row | None:
+        # у одного клиента может быть несколько смет: берём ту, где было последнее изменение
         return self.db.execute(
-            "SELECT * FROM estimates WHERE client_chat_id=? ORDER BY created_at DESC", (chat_id,)
+            "SELECT e.* FROM estimates e WHERE client_chat_id=? ORDER BY"
+            " (SELECT MAX(id) FROM changes c WHERE c.estimate_id=e.id) DESC NULLS LAST, created_at DESC",
+            (chat_id,),
         ).fetchone()
 
     # Изменения сметы

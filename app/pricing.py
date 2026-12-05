@@ -138,4 +138,6 @@ def _word_overlap(a: str, b: str) -> float:
     bw = {w[:5] for w in b.split() if len(w) > 2}
     if not aw or not bw:
         return 0.0
-    return len(aw & bw) / len(bw) * 0.85
+    common = len(aw & bw)
+    # доля слов позиции и доля слов фразы: короткая фраза «сложный» тоже должна находить позицию
+    return max(common / len(bw) * 0.85, common / len(aw) * 0.7)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import re
 import logging
 from dataclasses import dataclass
 from typing import Protocol
@@ -457,7 +458,7 @@ class Agent:
             except Exception as e:  # noqa: BLE001
                 log.warning("LLM explain failed: %s", e)
         rows = "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
-        return (f"Здравствуйте! Во время работы с {pet} врач добавил:\n{rows}\n\n"
+        return (f"Здравствуйте! {pet}: по ходу работы врач добавил:\n{rows}\n\n"
                 f"<b>Доплата: {rub_human(total(lines))}</b>\nЕсли есть вопросы, нажмите «Задать вопрос».")
 
     def _table(self, lines: list[Line], phrases: list[str]) -> str:
@@ -487,14 +488,19 @@ def numbers_ok(text: str, lines: list[Line]) -> bool:
     return True
 
 
+DEFER_RE = re.compile(r"потом|отлож\w*|не сейчас|позже|в следующий раз|следующ\w+ раз|в другой раз")
+AGREE_RE = re.compile(r"\b(согласен|согласна|ок|окей|давайте|оплачу|хорошо|да)\b")
+FILLER_RE = re.compile(r"\b(а|можно|давайте|пожалуйста|ли|это|мы|сами|купим|сделаем|зуб|зуба)\b")
+
+
 def _intent_rules(text: str, lines: list[Line], prices: PriceList) -> dict:
     t = text.lower()
-    if any(w in t for w in ("согласен", "согласна", "ок", "давайте", "оплачу", "хорошо")) and "потом" not in t:
-        return {"intent": "agree"}
-    if any(w in t for w in ("потом", "отлож", "не сейчас", "позже", "в следующий")):
-        codes = []
-        for ln in lines:
-            if any(c.code == ln.code for c in prices.candidates(t, limit=3)):
-                codes.append(ln.code)
+    if DEFER_RE.search(t):
+        in_change = {ln.code for ln in lines}
+        # ищем позицию по словам клиента без слов про отсрочку
+        what = FILLER_RE.sub(" ", DEFER_RE.sub(" ", t))
+        codes = [c.code for c in prices.candidates(what, limit=10) if c.code in in_change]
         return {"intent": "defer", "codes": codes[:1]}
+    if AGREE_RE.search(t) and "?" not in t:
+        return {"intent": "agree"}
     return {"intent": "question"}
