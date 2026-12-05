@@ -120,6 +120,10 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
 
     @r.message(Command("staff"))
     async def staff(m: Message) -> None:
+        cfg = agent.cfg
+        if not cfg.demo_mode and m.chat.id not in cfg.staff_chat_ids + cfg.admin_chat_ids:
+            await m.answer("Этот чат не указан в настройках как чат персонала.")
+            return
         store.set_chat(m.chat.id, staff=1, mode="staff")
         await staff_menu(m)
 

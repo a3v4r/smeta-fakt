@@ -299,7 +299,9 @@ class Agent:
             f"{self.w.nom.capitalize()} разрешил отложить «{lc(it.name)}». Два варианта:\n"
             f"1. Всё сейчас: {rub_human(total(full))}.\n"
             f"2. Сейчас без этой позиции: {rub_human(total(now_lines))}. "
-            f"Позже понадобится отдельный визит с наркозом, это от {rub_human(later)} вместо {rub_human(it.price_kop)} сейчас.\n"
+            + (f"{self.cfg.defer_note}, это от {rub_human(later)} вместо {rub_human(it.price_kop)} сейчас.\n"
+               if self.cfg.defer_extra_codes else f"Позже это можно сделать отдельно, примерно {rub_human(later)}.\n")
+            +
             "Как вам удобнее?"
         )
         await self.notify.client(est["client_chat_id"], text, [

@@ -5,6 +5,7 @@ auto_limit_rub: 3000        # доплату до этой суммы агент
 reminders_max: 2
 poll_seconds: 5
 remind_seconds: 120       # на защите; в работе разумно 15-30 минут
+demo_mode: true            # /staff открыт любому чату; в работе false и списки chat_id ниже
 staff_chat_ids: []          # Telegram chat_id врачей
 admin_chat_ids: []          # Telegram chat_id администраторов
 receipt:
@@ -23,6 +24,7 @@ parse_hints: |
   - «хозяин принёс анализы», «по Ричу» это notes. «воротник не нужен, свой принесли» это item.
 # если работу откладывают на отдельный визит, понадобится снова наркоз и подготовка
 defer_extra_codes: [V040, V022, V041]
+defer_note: Позже понадобится отдельный визит с наркозом
 demo:
   - {id: SF-0042, client: Анна, subject: Рич, email: demo-anna@example.com, codes: [V040, V022, V041, V030, V033, V073]}
   - {id: SF-0043, client: Олег, subject: Тимофей, email: demo-oleg@example.com, codes: [V010, V011, V016, V050, V062]}

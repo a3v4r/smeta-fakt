@@ -57,6 +57,7 @@ class ClinicConfig:
     reminders_max: int = 2
     poll_seconds: int = 5
     remind_seconds: int = 120      # через сколько напоминать о неоплаченной доплате
+    demo_mode: bool = True         # любой чат может стать персоналом через /staff; в работе false и списки chat_id
     receipt: ReceiptSettings = field(default_factory=ReceiptSettings)
     business_gen: str = "клиники"  # «клиенту ветклиники», «клиенту автосервиса»
     subject_title: str = "Питомец"  # что в смете: питомец, автомобиль
@@ -65,8 +66,9 @@ class ClinicConfig:
     staff_example: str = ""        # пример сообщения персонала в меню /staff
     code_example: str = "V032 1"   # пример позиции кодом прайса
     parse_hints: str = ""          # особые правила разбора для GigaChat
-    defer_extra_codes: list[str] = field(default_factory=list)
-    bundles: dict[str, list[str]] = field(default_factory=dict)  # работа → запчасти к ней: {"A040": ["A041*4"]}  # что добавится, если работу отложить на отдельный визит
+    defer_extra_codes: list[str] = field(default_factory=list)  # что добавится, если работу отложить на отдельный визит
+    defer_note: str = "Позже понадобится отдельный визит"      # текст к defer_extra_codes
+    bundles: dict[str, list[str]] = field(default_factory=dict)  # работа → запчасти к ней: {"A040": ["A041*4"]}
     demo: list[DemoEstimate] = field(default_factory=list)
     db_file: Path = ROOT / "smeta.db"
 
@@ -85,6 +87,8 @@ def load_secrets() -> Secrets:
 
 def load_clinic(path: Path | None = None) -> ClinicConfig:
     path = Path(path or os.getenv("CLINIC_CONFIG") or ROOT / "clinics" / "vet" / "config.yaml")
+    if not path.is_absolute():
+        path = ROOT / path
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     receipt = ReceiptSettings(**raw.pop("receipt", {}))
     staff = StaffWords(**raw.pop("staff", {}))

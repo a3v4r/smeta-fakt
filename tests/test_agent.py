@@ -210,5 +210,5 @@ def test_second_business_autoservice_without_code_changes(tmp_path):
     run(agent.client_text(333, "а стойку можно в следующий раз?"))
     assert "Можно отложить" in notify.last("staff")[1] and "🩺" not in notify.last("staff")[1]
     run(agent.doctor_defer(cid, "A030", True))
-    assert "Мастер разрешил" in notify.last("client")[1]
+    assert "Мастер разрешил" in notify.last("client")[1] and "наркоз" not in notify.last("client")[1]
     assert {ln.code for ln in store.change_lines(cid)} == {"A020", "A021"}   # стойка ушла вместе с запчастью

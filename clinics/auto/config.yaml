@@ -7,6 +7,7 @@ auto_limit_rub: 3000        # доплату до этой суммы агент
 reminders_max: 2
 poll_seconds: 5
 remind_seconds: 120
+demo_mode: true            # /staff открыт любому чату; в работе false и списки chat_id ниже
 staff_chat_ids: []          # Telegram chat_id мастеров
 admin_chat_ids: []          # Telegram chat_id администраторов
 receipt:
