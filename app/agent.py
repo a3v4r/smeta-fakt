@@ -9,7 +9,7 @@ import asyncio
 import html
 import re
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.config import ClinicConfig
@@ -45,6 +45,7 @@ class Agent:
     mcp: YooKassaMcp
     notify: Notifier
     brain: Brain | None = None
+    _tasks: set = field(default_factory=set)  # отложенные проверки чеков: держим ссылки, чтобы задачи не собрал GC
 
     @property
     def w(self):
@@ -473,12 +474,30 @@ class Agent:
             )
         await self._check_receipts(est["id"], refund_id=refund_id)
 
-    async def _check_receipts(self, est_id: str, payment_id: str | None = None, refund_id: str | None = None) -> None:
+    async def _check_receipts(self, est_id: str, payment_id: str | None = None, refund_id: str | None = None,
+                              attempt: int = 1) -> None:
+        """Чек пробивается не сразу: сначала его нет или он pending. Проверяем ещё раз через минуту, до 3 раз."""
         try:
             items = await self.mcp.get_receipts(payment_id=payment_id, refund_id=refund_id)
-            self.store.log(est_id, "чек проверен", "get_receipts", [(i.get("type"), i.get("status")) for i in items])
         except McpError as e:
             self.store.log(est_id, "чек не проверен", "get_receipts", str(e))
+            return
+        found = [(i.get("type"), i.get("status")) for i in items]
+        if items and all(i.get("status") == "succeeded" for i in items):
+            self.store.log(est_id, "чек пробит", "get_receipts", found)
+            return
+        if attempt >= 3:
+            self.store.log(est_id, "чек так и не пробит: нужна проверка человеком", "get_receipts", found)
+            await self.notify.admin(f"{est_id}: чек по {'возврату' if refund_id else 'платежу'} не пробит, проверьте кассу.")
+            return
+        self.store.log(est_id, "чек ещё формируется, проверю через минуту", "get_receipts", found)
+
+        async def later() -> None:
+            await asyncio.sleep(60)
+            await self._check_receipts(est_id, payment_id, refund_id, attempt + 1)
+        task = asyncio.create_task(later())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     # Вспомогательное
 

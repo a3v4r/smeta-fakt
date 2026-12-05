@@ -212,3 +212,14 @@ def test_second_business_autoservice_without_code_changes(tmp_path):
     run(agent.doctor_defer(cid, "A030", True))
     assert "Мастер разрешил" in notify.last("client")[1] and "наркоз" not in notify.last("client")[1]
     assert {ln.code for ln in store.change_lines(cid)} == {"A020", "A021"}   # стойка ушла вместе с запчастью
+
+
+def test_receipt_not_ready_is_not_reported_as_checked(env):
+    agent, store, mcp, notify = env
+
+    async def no_receipts(payment_id=None, refund_id=None):
+        return []
+    mcp.get_receipts = no_receipts
+    run(agent._check_receipts("SF-0043", refund_id="ref-1"))
+    steps = [r["step"] for r in store.events()]
+    assert any("формируется" in s for s in steps) and not any(s == "чек пробит" for s in steps)
