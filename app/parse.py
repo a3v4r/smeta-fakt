@@ -36,6 +36,7 @@ class ParsedItem:
 class Parsed:
     kind: str                      # increase | decrease
     items: list[ParsedItem]
+    notes: list[str] = field(default_factory=list)   # фразы без позиции прайса: пояснения врача
 
     @property
     def unsure(self) -> list[ParsedItem]:
@@ -103,6 +104,8 @@ def _pick(phrase: str, prices: PriceList) -> tuple[str | None, float, list[str]]
         return None, 0.0, []
     cands = [it.code for _, it in scored]
     top = scored[0][0]
+    if top < 0.5:
+        return None, 0.0, cands  # похоже на пояснение, а не на работу из прайса
     second = scored[1][0] if len(scored) > 1 else 0.0
     conf = 0.8 if top >= 0.9 and top - second >= 0.05 else (0.6 if top >= 0.75 and top - second >= 0.1 else 0.45)
     code = cands[0]
@@ -118,6 +121,7 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
     if direct:
         return direct
     items: list[ParsedItem] = []
+    notes: list[str] = []
     for phrase in split_phrases(text):
         mod = TOOTH_MOD_RE.match(phrase.lower())
         prev = items[-1] if items else None
@@ -147,9 +151,12 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
             # «синулокс, семь таблеток»: количество относится к прошлой позиции
             prev.qty, prev.phrase = qty, f"{prev.phrase}, {phrase}"
             continue
+        if code is None:
+            notes.append(phrase)
+            continue
         if code in ("V031", "V032") and TOOTH_NAME_RE.search(phrase.lower()):
             qty = 1  # назван конкретный зуб: «два зуба под удаление: премоляр…» дальше перечисляет по одному
         if code and prices.get(code).minutes_per_unit and minutes:
             qty = prices.qty_from_minutes(code, minutes)
         items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=conf, minutes=minutes, candidates=cands))
-    return Parsed(kind=detect_kind(text), items=items)
+    return Parsed(kind=detect_kind(text), items=items, notes=notes)

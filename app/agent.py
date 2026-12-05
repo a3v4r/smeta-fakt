@@ -86,6 +86,9 @@ class Agent:
         msg = f"<b>{est_id}, {est['pet']}</b>: изменения сметы\n{table}\n<b>{sign}: {rub_human(total(lines))}</b>"
         if unsure:
             msg += "\n\n" + self._unsure_text(unsure)
+        if parsed.notes:
+            msg += ("\n\nНе учёл как работы: " + ", ".join(f"«{html.escape(n)}»" for n in parsed.notes)
+                    + ". Если это работа, пришлите код.")
 
         if parsed.kind == "decrease":
             await self._propose_refund(cid, msg)
@@ -236,7 +239,7 @@ class Agent:
         full = self.store.change_lines(cid, include_deferred=True)
         if not allowed:
             await self.notify.client(est["client_chat_id"],
-                                     f"Врач считает, что «{it.name.lower()}» откладывать нельзя: это нужно сделать сейчас.",
+                                     f"Врач считает, что «{lc(it.name)}» откладывать нельзя: это нужно сделать сейчас.",
                                      [[(f"Согласен, {rub_human(total(full))}", f"agree:{cid}")], [("Задать вопрос", f"ask:{cid}")]])
             return
         self.store.set_deferred(cid, code, True)
@@ -245,7 +248,7 @@ class Agent:
         self.store.update_change(cid, status="split_offered")
         self.store.log(est["id"], "предложена разбивка", detail={"всё": rub_human(total(full)), "сейчас": rub_human(total(now_lines)), "потом": rub_human(later)})
         text = (
-            f"Врач разрешил отложить «{it.name.lower()}». Два варианта:\n"
+            f"Врач разрешил отложить «{lc(it.name)}». Два варианта:\n"
             f"1. Всё сейчас: {rub_human(total(full))}.\n"
             f"2. Сейчас без этой позиции: {rub_human(total(now_lines))}. "
             f"Позже понадобится отдельный визит с наркозом, это от {rub_human(later)} вместо {rub_human(it.price_kop)} сейчас.\n"
@@ -304,9 +307,10 @@ class Agent:
         self.store.add_refund(r, est_id, cid, amount)
         self.store.update_change(cid, status="refunding")
         self.store.log(est_id, "возврат создан", "create_refund", {"id": r["id"], "status": r["status"]})
-        await self.notify.admin(f"Возврат {rub_human(amount)} по {est_id} создан, статус: {r['status']}.")
         if r.get("status") == "succeeded":
             await self._refund_done(r["id"])
+        else:
+            await self.notify.admin(f"Возврат {rub_human(amount)} по {est_id} создан, жду подтверждения ЮKassa.")
 
     # 0. Предоплата по смете (до начала работ)
 
@@ -397,7 +401,7 @@ class Agent:
         deferred = self.store.deferred_lines(ch["id"])
         note = ""
         if deferred:
-            note = "\nОтложено на следующий визит: " + ", ".join(d.name.lower() for d in deferred) + "."
+            note = "\nОтложено на следующий визит: " + ", ".join(lc(d.name) for d in deferred) + "."
         await self.notify.staff(f"✅ {est['id']}: клиент оплатил {rub_human(p['amount_kop'])}. Можно продолжать.{note}")
         if est["client_chat_id"]:
             await self.notify.client(est["client_chat_id"], f"Оплата {rub_human(p['amount_kop'])} получена, спасибо. Чек придёт на почту.")
@@ -409,7 +413,7 @@ class Agent:
         self.store.update_refund(refund_id, status="succeeded")
         self.store.update_change(r["change_id"], status="refunded")
         lines = self.store.change_lines(r["change_id"])
-        names = ", ".join(ln.name.lower() for ln in lines)
+        names = ", ".join(lc(ln.name) for ln in lines)
         await self.notify.admin(f"✅ {est['id']}: возврат {rub_human(r['amount_kop'])} проведён.")
         if est["client_chat_id"]:
             await self.notify.client(
@@ -475,6 +479,11 @@ class Agent:
             c = ", ".join(i.candidates[:3]) if i.candidates else "нет вариантов"
             rows.append(f"• «{html.escape(i.phrase)}»: не уверен (варианты: {c})")
         return "Уточните, пришлите коды, например «V032 1»:\n" + "\n".join(rows)
+
+
+def lc(name: str) -> str:
+    """Название с маленькой буквы, но аббревиатуры (ЭКГ, УЗИ) как есть."""
+    return name if name[:2].isupper() else name[:1].lower() + name[1:]
 
 
 def numbers_ok(text: str, lines: list[Line]) -> bool:

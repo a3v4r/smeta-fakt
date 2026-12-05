@@ -44,3 +44,11 @@ def test_demo_voice_text(prices):
     r = parse_rules(text, prices)
     assert not r.unsure
     assert total(lines(r, prices)) == 5_130_00
+
+
+def test_doctor_comments_are_notes(prices):
+    r = parse_rules("Тимофею ЭКГ не делали, биохимию тоже, хозяин принёс свежие анализы. Воротник не нужен, свой принесли.",
+                    prices)
+    assert not r.unsure
+    assert r.notes == ["хозяин принёс свежие анализы", "свой принесли"]
+    assert total(lines(r, prices)) == 4_100_00
