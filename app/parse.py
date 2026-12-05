@@ -16,7 +16,7 @@ NUM_WORDS = {
     "четырнадцать": 14, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
     "пару": 2, "пара": 2,
 }
-SKIP_RE = re.compile(r"^по \w+$")  # «По Ричу»: обращение, а не позиция
+SKIP_RE = re.compile(r"^(по \w+|на ?дом|ещё|еще|также|и)$")  # «По Ричу», «на дом»: не позиция
 MINUTE_WORDS = {"полчаса": 30, "час": 60, "полтора часа": 90, "четверть часа": 15}
 NEGATIVE = re.compile(r"\b(не делали|не делаем|не нужн\w*|не понадоб\w*|отмен\w*|убира\w*|убрать|минус|без)\b")
 CODE_RE = re.compile(r"\b([VA]\d{3})\s*[x×*]?\s*(\d+)?", re.I)
@@ -58,7 +58,7 @@ def extract_minutes(phrase: str) -> int | None:
     for w, m in MINUTE_WORDS.items():
         if w in p:
             return m
-    m = re.search(r"(\d+)\s*мин", p)
+    m = re.search(r"(\d+)\s*мин", p) or re.search(r"мин\w*\s+на\s+(\d+)", p)
     if m:
         return int(m.group(1))
     for w, n in NUM_WORDS.items():
@@ -159,4 +159,10 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
         if code and prices.get(code).minutes_per_unit and minutes:
             qty = prices.qty_from_minutes(code, minutes)
         items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=conf, minutes=minutes, candidates=cands))
+    named = [i for i in items if i.code in TOOTH_CODES.values() and TOOTH_NAME_RE.search(i.phrase.lower())]
+    if named:
+        generic = [i for i in items if i.code in TOOTH_CODES.values() and i not in named
+                   and not TOOTH_NAME_RE.search(i.phrase.lower()) and "зуб" in i.phrase.lower()]
+        items = [i for i in items if i not in generic]
+        notes += [i.phrase for i in generic]
     return Parsed(kind=detect_kind(text), items=items, notes=notes)

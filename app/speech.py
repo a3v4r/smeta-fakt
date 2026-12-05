@@ -19,7 +19,8 @@ class Transcriber:
         self._model = None
         # подсказка со словами из прайса: Whisper лучше узнаёт «синулокс», «премоляр», «катетер»
         words = {s for it in prices.items.values() for s in it.synonyms if len(s) > 3}
-        self.prompt = "Врач ветклиники диктует изменения сметы: " + ", ".join(sorted(words))[:600]
+        self.prompt = ("Врач ветклиники диктует изменения сметы, например: по Ричу, синулокс 250 мг, семь таблеток; "
+                       "наркоз ещё 30 минут. Термины: " + ", ".join(sorted(words))[:600])
 
     def _load(self):
         if self._model is None:

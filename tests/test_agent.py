@@ -173,3 +173,15 @@ def test_llm_disagreement_prefers_sure_rules(env):
     parsed, mode = run(agent._parse("SF-0043", text))
     assert sorted(i.code for i in parsed.items) == ["V011", "V016", "V062"]
     assert "правила" in mode
+
+
+def test_voice_misrecognition_is_caught(env):
+    """Whisper склеил «двести пятьдесят, семь таблеток» в «257 таблеток»: агент спрашивает врача, а не берёт деньги."""
+    agent, store, mcp, notify = env
+    text = ("паричу, два зуба под удаление, верхний четвёртый, прямоляр справа, там сложный и нижний резец, простое, "
+            "наркоз продлеваем минут на 30, надом, синулокс, 257 таблеток.")
+    cid = run(agent.on_doctor_text("SF-0042", text))
+    codes = {ln.code: ln.qty for ln in store.change_lines(cid)}
+    assert codes == {"V032": 1, "V031": 1, "V042": 2}
+    msg = notify.last("admin")[1]
+    assert "V070 × 257?" in msg and "4 500 ₽" in msg

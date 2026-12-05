@@ -15,7 +15,7 @@ from typing import Protocol
 from app.config import ClinicConfig
 from app.parse import SKIP_RE, Parsed, parse_codes, parse_rules
 from app.pay.mcp import McpError, YooKassaMcp
-from app.pricing import Line, PriceList, deferred_cost_estimate, refund_available, rub, rub_human, total
+from app.pricing import Line, PriceList, deferred_cost_estimate, qty_ok, refund_available, rub, rub_human, total
 from app.store import Store, now
 
 log = logging.getLogger(__name__)
@@ -57,9 +57,18 @@ class Agent:
             await self.notify.staff(f"Смета {est_id} не найдена.")
             return None
         self.store.log(est_id, "врач прислал изменения", detail=text)
+        # «По Ричу» / «паричу» (так его слышит распознавание): обращение к питомцу, не работа
+        pet = (est["pet"] or "").lower()
+        if len(pet) >= 3:
+            text = re.sub(rf"\b(?:по|па)\s*{re.escape(pet[:3])}\w*[,.:]?", " ", text, flags=re.I).strip()
         parsed, mode = await self._parse(est_id, text)
         self.store.log(est_id, f"сопоставление с прайсом: {mode}",
                        detail=[(i.phrase, i.code, i.qty, round(i.confidence, 2)) for i in parsed.items])
+        for i in parsed.items:
+            if i.code and not qty_ok(self.prices.get(i.code), i.qty):
+                self.store.log(est_id, f"подозрительное количество {i.code} × {i.qty}: спрашиваю врача")
+                i.confidence = 0.0
+                i.candidates = [f"{i.code} × {i.qty}?"]
 
         sure = [i for i in parsed.items if i.code and i.confidence >= 0.6]
         unsure = parsed.unsure

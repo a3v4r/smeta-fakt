@@ -99,6 +99,14 @@ class PriceList:
         return [(s, it) for s, it in scored[:limit] if s > 0.3]
 
 
+MAX_QTY = {"таблетка": 60, "зуб": 12, "инъекция": 10, "сутки": 14, "15 мин": 16, "флакон": 5, "шт": 5}
+
+
+def qty_ok(item: PriceItem, qty: int) -> bool:
+    """Защита от ошибок распознавания: «двести пятьдесят, семь таблеток» → «257 таблеток»."""
+    return 1 <= qty <= MAX_QTY.get(item.unit, 3)
+
+
 def total(lines: list[Line]) -> int:
     return sum(ln.total_kop for ln in lines)
 
