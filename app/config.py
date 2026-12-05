@@ -30,6 +30,24 @@ class ReceiptSettings:
 
 
 @dataclass
+class StaffWords:
+    """Как называть того, кто делает работу: врач, мастер. Нужны падежи для сообщений."""
+    nom: str = "врач"
+    dat: str = "врачу"
+    gen: str = "врача"
+    icon: str = "🩺"
+
+
+@dataclass
+class DemoEstimate:
+    id: str
+    client: str
+    subject: str                  # питомец, автомобиль, устройство
+    email: str
+    codes: list[str]
+
+
+@dataclass
 class ClinicConfig:
     name: str
     price_file: Path
@@ -40,6 +58,17 @@ class ClinicConfig:
     poll_seconds: int = 5
     remind_seconds: int = 120      # через сколько напоминать о неоплаченной доплате
     receipt: ReceiptSettings = field(default_factory=ReceiptSettings)
+    business_gen: str = "клиники"  # «клиенту ветклиники», «клиенту автосервиса»
+    subject_title: str = "Питомец"  # что в смете: питомец, автомобиль
+    staff: StaffWords = field(default_factory=StaffWords)
+    speech_hint: str = ""          # пример диктовки для Whisper
+    staff_example: str = ""        # пример сообщения персонала в меню /staff
+    code_example: str = "V032 1"   # пример позиции кодом прайса
+    parse_hints: str = ""          # особые правила разбора для GigaChat
+    defer_extra_codes: list[str] = field(default_factory=list)
+    bundles: dict[str, list[str]] = field(default_factory=dict)  # работа → запчасти к ней: {"A040": ["A041*4"]}  # что добавится, если работу отложить на отдельный визит
+    demo: list[DemoEstimate] = field(default_factory=list)
+    db_file: Path = ROOT / "smeta.db"
 
 
 def load_secrets() -> Secrets:
@@ -58,5 +87,9 @@ def load_clinic(path: Path | None = None) -> ClinicConfig:
     path = Path(path or os.getenv("CLINIC_CONFIG") or ROOT / "clinics" / "vet" / "config.yaml")
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     receipt = ReceiptSettings(**raw.pop("receipt", {}))
+    staff = StaffWords(**raw.pop("staff", {}))
+    demo = [DemoEstimate(**d) for d in raw.pop("demo", [])]
     raw["price_file"] = (path.parent / raw["price_file"]).resolve()
-    return ClinicConfig(receipt=receipt, **raw)
+    if raw.get("db_file"):
+        raw["db_file"] = (ROOT / raw["db_file"]).resolve()
+    return ClinicConfig(receipt=receipt, staff=staff, demo=demo, **raw)

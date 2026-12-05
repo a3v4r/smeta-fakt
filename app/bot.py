@@ -1,4 +1,4 @@
-"""Telegram: чат персонала (врач и администратор) и чат клиента в одном боте.
+"""Telegram: чат персонала (врач или мастер и администратор) и чат клиента в одном боте.
 
 Персонал: /staff. Клиент: ссылка вида t.me/<бот>?start=SF-0042.
 Для показа с одного аккаунта: /client переключает чат в роль клиента, /staff обратно.
@@ -22,7 +22,7 @@ from app.seed import seed
 from app.store import Store
 
 log = logging.getLogger(__name__)
-EST_RE = re.compile(r"\bSF-\d{4}\b", re.I)
+EST_RE = re.compile(r"\b[A-ZА-Я]{2,4}-\d{3,5}\b", re.I)  # SF-0042, AS-0101
 
 
 def keyboard(buttons: Buttons | None) -> InlineKeyboardMarkup | None:
@@ -38,7 +38,7 @@ def keyboard(buttons: Buttons | None) -> InlineKeyboardMarkup | None:
 
 
 class TgNotifier:
-    """Куда агент пишет: врачам, администраторам, клиенту."""
+    """Куда агент пишет: персоналу, администраторам, клиенту."""
 
     def __init__(self, bot: Bot, store: Store, cfg: ClinicConfig) -> None:
         self.bot, self.store, self.cfg = bot, store, cfg
@@ -58,7 +58,7 @@ class TgNotifier:
 
     async def staff(self, text: str, buttons: Buttons | None = None) -> None:
         for cid in self._staff():
-            await self._send(cid, "🩺 <i>Врачу</i>\n" + text, buttons)
+            await self._send(cid, f"{self.cfg.staff.icon} <i>{self.cfg.staff.dat.capitalize()}</i>\n" + text, buttons)
 
     async def admin(self, text: str, buttons: Buttons | None = None) -> None:
         for cid in self._admins():
@@ -95,7 +95,7 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         await m.answer(
             f"<b>{agent.cfg.name}</b>, чат персонала.\n{est_list()}\n\n"
             f"Текущая смета: <b>{cur or 'не выбрана'}</b>. Пишите изменения обычным текстом, например:\n"
-            "<i>По Ричу: два зуба под удаление, один сложный, наркоз на полчаса дольше, синулокс 7 таблеток</i>\n\n"
+            f"<i>{html.escape(agent.cfg.staff_example)}</i>\n\n"
             f"Ссылки для клиентов:\n{links or 'нет'}\n\n"
             "/demo демо-сметы, /log журнал, /stats итоги смены, /client стать клиентом",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
@@ -132,7 +132,7 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
     async def demo(m: Message) -> None:
         if not is_staff(m.chat.id):
             return
-        seed(store, agent.prices)
+        seed(store, agent.prices, agent.cfg.demo)
         await staff_menu(m)
 
     @r.message(Command("est"))
@@ -245,11 +245,11 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         if ch and ch["mode"] == "staff" and is_staff(chat_id):
             est_id = _find_estimate(store, text, ch["current_est"])
             if not est_id:
-                await agent.notify._send(chat_id, "По какой смете? Выберите в /staff или начните с номера, например SF-0042.", None)
+                await agent.notify._send(chat_id, "По какой смете? Выберите в /staff или начните с номера сметы.", None)
                 return
             store.set_chat(chat_id, current_est=est_id)
             if voice:
-                store.log(est_id, "голосовое врача распознано (Whisper)", detail=text)
+                store.log(est_id, f"голосовое {agent.cfg.staff.gen} распознано (Whisper)", detail=text)
             await agent.on_doctor_text(est_id, text)
         else:
             await agent.client_text(chat_id, text)

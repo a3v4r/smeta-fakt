@@ -1,4 +1,4 @@
-"""Распознавание голосовых врача: Whisper (faster-whisper) локально, без внешних сервисов и ключей."""
+"""Распознавание голосовых персонала: Whisper (faster-whisper) локально, без внешних сервисов и ключей."""
 from __future__ import annotations
 
 import asyncio
@@ -14,13 +14,12 @@ log = logging.getLogger(__name__)
 
 
 class Transcriber:
-    def __init__(self, prices: PriceList, model: str | None = None) -> None:
+    def __init__(self, prices: PriceList, model: str | None = None, hint: str = "") -> None:
         self.model_name = model or os.getenv("WHISPER_MODEL", "small")
         self._model = None
         # подсказка со словами из прайса: Whisper лучше узнаёт «синулокс», «премоляр», «катетер»
         words = {s for it in prices.items.values() for s in it.synonyms if len(s) > 3}
-        self.prompt = ("Врач ветклиники диктует изменения сметы, например: по Ричу, синулокс 250 мг, семь таблеток; "
-                       "наркоз ещё 30 минут. Термины: " + ", ".join(sorted(words))[:600])
+        self.prompt = ((hint or "Диктовка изменений сметы.") + " Термины: " + ", ".join(sorted(words)))[:800]
 
     def _load(self):
         if self._model is None:

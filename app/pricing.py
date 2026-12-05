@@ -99,7 +99,14 @@ class PriceList:
         return [(s, it) for s, it in scored[:limit] if s > 0.3]
 
 
-MAX_QTY = {"таблетка": 60, "зуб": 12, "инъекция": 10, "сутки": 14, "15 мин": 16, "флакон": 5, "шт": 5}
+MAX_QTY = {"таблетка": 60, "зуб": 12, "инъекция": 10, "сутки": 14, "15 мин": 16, "флакон": 5, "шт": 5,
+           "л": 12, "комплект": 2}
+
+
+def code_qty(s: str) -> tuple[str, int]:
+    """«A011*4» → ("A011", 4); «A012» → ("A012", 1)."""
+    code, _, n = str(s).partition("*")
+    return code.strip().upper(), int(n or 1)
 
 
 def qty_ok(item: PriceItem, qty: int) -> bool:
@@ -129,7 +136,7 @@ def without(lines: list[Line], codes: set[str]) -> list[Line]:
 
 def deferred_cost_estimate(prices: PriceList, deferred: list[Line], extra_codes: list[str]) -> int:
     """Сколько будет стоить отложенная работа отдельным визитом: сама работа плюс подготовка (наркоз и т.п.)."""
-    return total(deferred) + sum(prices.get(c).price_kop for c in extra_codes)
+    return total(deferred) + sum(prices.get(c).price_kop for c in extra_codes if c in prices.items)
 
 
 def refund_available(paid_kop: int, refunded_kop: list[int]) -> int:

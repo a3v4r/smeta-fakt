@@ -1,4 +1,4 @@
-"""Агент «Смета → факт»: ведёт изменение сметы от слов врача до денег в кассе.
+"""Агент «Смета → факт»: ведёт изменение сметы от слов мастера или врача до денег в кассе.
 
 Не зависит от Telegram: общается через Notifier. Деньги считает pricing, двигает MCP ЮKassa,
 языковая модель (если подключена) только сопоставляет фразы и пишет тексты.
@@ -13,17 +13,14 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.config import ClinicConfig
-from app.parse import SKIP_RE, Parsed, parse_codes, parse_rules
+from app.parse import SKIP_RE, Parsed, ParsedItem, parse_codes, parse_rules
 from app.pay.mcp import McpError, YooKassaMcp
-from app.pricing import Line, PriceList, deferred_cost_estimate, qty_ok, refund_available, rub, rub_human, total
+from app.pricing import Line, PriceList, code_qty, deferred_cost_estimate, qty_ok, refund_available, rub, rub_human, total
 from app.store import Store, now
 
 log = logging.getLogger(__name__)
 
 Buttons = list[list[tuple[str, str]]]   # ряды кнопок: (текст, callback_data)
-
-# что понадобится, если отложенную работу делать отдельным визитом под наркозом
-PREP_FOR_LATER = ["V040", "V022", "V041"]
 
 
 class Notifier(Protocol):
@@ -49,14 +46,18 @@ class Agent:
     notify: Notifier
     brain: Brain | None = None
 
-    # 1. Врач надиктовал изменения
+    @property
+    def w(self):
+        return self.cfg.staff
+
+    # 1. Врач (мастер) надиктовал изменения
 
     async def on_doctor_text(self, est_id: str, text: str) -> int | None:
         est = self.store.estimate(est_id)
         if not est:
             await self.notify.staff(f"Смета {est_id} не найдена.")
             return None
-        self.store.log(est_id, "врач прислал изменения", detail=text)
+        self.store.log(est_id, f"{self.w.nom} прислал изменения", detail=text)
         # «По Ричу» / «паричу» (так его слышит распознавание): обращение к питомцу, не работа
         pet = (est["pet"] or "").lower()
         if len(pet) >= 3:
@@ -66,16 +67,17 @@ class Agent:
                        detail=[(i.phrase, i.code, i.qty, round(i.confidence, 2)) for i in parsed.items])
         for i in parsed.items:
             if i.code and not qty_ok(self.prices.get(i.code), i.qty):
-                self.store.log(est_id, f"подозрительное количество {i.code} × {i.qty}: спрашиваю врача")
+                self.store.log(est_id, f"подозрительное количество {i.code} × {i.qty}: спрашиваю {self.w.gen}")
                 i.confidence = 0.0
                 i.candidates = [f"{i.code} × {i.qty}?"]
 
+        self._add_bundles(parsed)
         sure = [i for i in parsed.items if i.code and i.confidence >= 0.6]
         unsure = parsed.unsure
         lines = [self.prices.line(i.code, i.qty) for i in sure]
         phrases = [i.phrase for i in sure]
         if not lines:
-            await self.notify.staff(self._unsure_text(unsure) or "Не нашёл позиций в прайсе. Пришлите коды, например: V032 1")
+            await self.notify.staff(self._unsure_text(unsure) or f"Не нашёл позиций в прайсе. Пришлите коды, например: {self.cfg.code_example}")
             return None
 
         cid = self.store.add_change(est_id, parsed.kind, lines, phrases, text)
@@ -106,6 +108,20 @@ class Agent:
                                     [[("Отправить клиенту", f"approve:{cid}"), ("Отклонить", f"cancel:{cid}")]])
         return cid
 
+    def _add_bundles(self, parsed: Parsed) -> None:
+        """Работа тянет за собой запчасти из конфига: «замена колодок» → работа + комплект колодок."""
+        have = {i.code for i in parsed.items}
+        for i in list(parsed.items):
+            if not i.code or i.confidence < 0.6:
+                continue
+            for part in self.cfg.bundles.get(i.code, []):
+                code, n = code_qty(part)
+                if code in have or code not in self.prices.items:
+                    continue
+                parsed.items.append(ParsedItem(phrase=f"{i.phrase}: запчасть", code=code, qty=i.qty * n,
+                                               confidence=i.confidence))
+                have.add(code)
+
     async def _parse(self, est_id: str, text: str) -> tuple[Parsed, str]:
         """Два независимых разбора: правила и GigaChat. Расходятся: берём тот, где все позиции найдены уверенно."""
         direct = parse_codes(text, self.prices)
@@ -130,7 +146,7 @@ class Agent:
             return llm, "GigaChat (правила не уверены)"
         if not rules.unsure:
             return rules, "правила (GigaChat разошёлся)"
-        return llm, "GigaChat, есть вопросы врачу"
+        return llm, f"GigaChat, есть вопросы {self.w.dat}"
 
     async def admin_approve(self, cid: int, who: str = "администратор") -> None:
         ch = self.store.change(cid)
@@ -214,7 +230,7 @@ class Agent:
             return
         ch = self.store.last_change(est["id"])
         if not ch or ch["status"] not in ("sent", "disputed", "split_offered"):
-            await self.notify.client(chat_id, "Передал ваше сообщение врачу.")
+            await self.notify.client(chat_id, f"Передал ваше сообщение {self.w.dat}.")
             await self.notify.staff(f"{est['id']}, сообщение клиента: {html.escape(text)}")
             return
         lines = self.store.change_lines(ch["id"])
@@ -233,18 +249,18 @@ class Agent:
         elif kind == "defer" and intent.get("codes"):
             codes = [c for c in intent["codes"] if any(ln.code == c for ln in lines)]
             if not codes:
-                await self.notify.client(chat_id, "Уточню у врача и вернусь.")
+                await self.notify.client(chat_id, f"Уточню у {self.w.gen} и вернусь.")
                 return
             self.store.update_change(ch["id"], status="disputed")
             for code in codes:
                 it = self.prices.get(code)
                 note = "" if it.deferrable else " (в прайсе отмечено как неоткладываемое)"
-                self.store.log(est["id"], f"клиент просит отложить {code}: спрашиваю врача")
+                self.store.log(est["id"], f"клиент просит отложить {code}: спрашиваю {self.w.gen}")
                 await self.notify.staff(
                     f"{est['id']}: клиент просит отложить «{it.name}»{note}. Можно отложить?",
                     [[("Да, можно", f"defer_ok:{ch['id']}:{code}"), ("Нет, нужно сейчас", f"defer_no:{ch['id']}:{code}")]],
                 )
-            await self.notify.client(chat_id, "Спросил врача, можно ли это отложить. Ответ придёт через пару минут.")
+            await self.notify.client(chat_id, f"Спросил {self.w.gen}, можно ли это отложить. Ответ придёт через пару минут.")
         else:
             answer = None
             if self.brain:
@@ -256,7 +272,7 @@ class Agent:
                     answer = html.escape(answer) if answer else None
                 except Exception as e:  # noqa: BLE001
                     log.warning("LLM answer failed: %s", e)
-            answer = answer or "Передал вопрос врачу, он ответит в этом чате."
+            answer = answer or f"Передал вопрос {self.w.dat}, он ответит в этом чате."
             await self.notify.client(chat_id, answer, [[(f"Согласен, {rub_human(total(lines))}", f"agree:{ch['id']}")]])
             await self.notify.staff(f"{est['id']}, вопрос клиента: {html.escape(text)}")
 
@@ -264,20 +280,23 @@ class Agent:
         ch = self.store.change(cid)
         est = self.store.estimate(ch["estimate_id"])
         it = self.prices.get(code)
-        self.store.log(est["id"], f"человек: врач {'разрешил' if allowed else 'не разрешил'} отложить {code}")
+        self.store.log(est["id"], f"человек: {self.w.nom} {'разрешил' if allowed else 'не разрешил'} отложить {code}")
         full = self.store.change_lines(cid, include_deferred=True)
         if not allowed:
             await self.notify.client(est["client_chat_id"],
-                                     f"Врач считает, что «{lc(it.name)}» откладывать нельзя: это нужно сделать сейчас.",
+                                     f"{self.w.nom.capitalize()} считает, что «{lc(it.name)}» откладывать нельзя: это нужно сделать сейчас.",
                                      [[(f"Согласен, {rub_human(total(full))}", f"agree:{cid}")], [("Задать вопрос", f"ask:{cid}")]])
             return
         self.store.set_deferred(cid, code, True)
+        for part in self.cfg.bundles.get(code, []):  # запчасти откладываются вместе с работой
+            if any(ln.code == code_qty(part)[0] for ln in self.store.change_lines(cid)):
+                self.store.set_deferred(cid, code_qty(part)[0], True)
         now_lines = self.store.change_lines(cid)
-        later = deferred_cost_estimate(self.prices, self.store.deferred_lines(cid), PREP_FOR_LATER)
+        later = deferred_cost_estimate(self.prices, self.store.deferred_lines(cid), self.cfg.defer_extra_codes)
         self.store.update_change(cid, status="split_offered")
         self.store.log(est["id"], "предложена разбивка", detail={"всё": rub_human(total(full)), "сейчас": rub_human(total(now_lines)), "потом": rub_human(later)})
         text = (
-            f"Врач разрешил отложить «{lc(it.name)}». Два варианта:\n"
+            f"{self.w.nom.capitalize()} разрешил отложить «{lc(it.name)}». Два варианта:\n"
             f"1. Всё сейчас: {rub_human(total(full))}.\n"
             f"2. Сейчас без этой позиции: {rub_human(total(now_lines))}. "
             f"Позже понадобится отдельный визит с наркозом, это от {rub_human(later)} вместо {rub_human(it.price_kop)} сейчас.\n"
@@ -493,7 +512,7 @@ class Agent:
                 log.warning("LLM explanation rejected by number check")
             except Exception as e:  # noqa: BLE001
                 log.warning("LLM explain failed: %s", e)
-        return (f"Здравствуйте! {pet}: по ходу работы врач добавил:\n{table}\n"
+        return (f"Здравствуйте! {pet}: по ходу работы {self.w.nom} добавил:\n{table}\n"
                 "Если есть вопросы, нажмите «Задать вопрос».")
 
     def _table(self, lines: list[Line], phrases: list[str]) -> str:
@@ -501,15 +520,14 @@ class Agent:
             f"• «{html.escape(ph)}» → {ln.code} {ln.name} × {ln.qty} = {rub_human(ln.total_kop)}" for ln, ph in zip(lines, phrases)
         )
 
-    @staticmethod
-    def _unsure_text(unsure) -> str:
+    def _unsure_text(self, unsure) -> str:
         if not unsure:
             return ""
         rows = []
         for i in unsure:
             c = ", ".join(i.candidates[:3]) if i.candidates else "нет вариантов"
             rows.append(f"• «{html.escape(i.phrase)}»: не уверен (варианты: {c})")
-        return "Уточните, пришлите коды, например «V032 1»:\n" + "\n".join(rows)
+        return f"Уточните, пришлите коды, например «{self.cfg.code_example}»:\n" + "\n".join(rows)
 
 
 def lc(name: str) -> str:

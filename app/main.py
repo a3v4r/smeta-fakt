@@ -30,21 +30,21 @@ async def main() -> None:
     secrets = load_secrets()
     cfg = load_clinic()
     prices = PriceList.load(cfg.price_file)
-    store = Store(ROOT / "smeta.db")
+    store = Store(cfg.db_file)
     store.listeners.append(print_event)
     mcp = YooKassaMcp(secrets.mcp_url, secrets.mcp_token)
     bot = Bot(secrets.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     brain = None
     if secrets.gigachat_key:
         from app.llm import GigaBrain
-        brain = GigaBrain(secrets.gigachat_key, model=os.getenv("GIGACHAT_MODEL", "GigaChat-2-Pro"))
+        brain = GigaBrain(secrets.gigachat_key, model=os.getenv("GIGACHAT_MODEL", "GigaChat-2-Pro"), cfg=cfg)
     agent = Agent(cfg, prices, store, mcp, TgNotifier(bot, store, cfg), brain)
 
     dp = Dispatcher()
     speech = None
     if os.getenv("WHISPER_MODEL", "small") != "off":
         from app.speech import Transcriber
-        speech = Transcriber(prices)
+        speech = Transcriber(prices, hint=cfg.speech_hint)
         await speech.warm_up()  # модель грузится ~20 с, лучше до первого голосового
     dp.include_router(build_router(agent, store, speech))
     watcher = asyncio.create_task(agent.watch_forever())

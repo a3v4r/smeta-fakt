@@ -1,4 +1,4 @@
-"""Разбор фраз врача в позиции прайса.
+"""Разбор фраз врача или мастера в позиции прайса.
 
 Основной путь: GigaChat выбирает код позиции из кандидатов (app/llm.py).
 Этот модуль даёт кандидатов, правила для количества и запасной режим без модели.
@@ -16,7 +16,7 @@ NUM_WORDS = {
     "четырнадцать": 14, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
     "пару": 2, "пара": 2,
 }
-SKIP_RE = re.compile(r"^(по \w+|на ?дом|ещё|еще|также|и)$")  # «По Ричу», «на дом»: не позиция
+SKIP_RE = re.compile(r"^(по \w+|на ?дом|ещё|еще|также|и|(?:тоже )?(?:меняем|делаем|ставим|заменить))$")  # «По Ричу», «меняем»
 MINUTE_WORDS = {"полчаса": 30, "час": 60, "полтора часа": 90, "четверть часа": 15}
 NEGATIVE = re.compile(r"\b(не делали|не делаем|не нужн\w*|не понадоб\w*|отмен\w*|убира\w*|убрать|минус|без)\b")
 CODE_RE = re.compile(r"\b([VA]\d{3})\s*[x×*]?\s*(\d+)?", re.I)
@@ -69,7 +69,7 @@ def extract_minutes(phrase: str) -> int | None:
 
 def extract_qty(phrase: str) -> int:
     p = phrase.lower()
-    m = re.search(r"\b(\d+)\s*(шт|таб|зуб|флак|инъек|укол|сут|раз)", p) or re.search(r"\b(\d+)\b", p)
+    m = re.search(r"\b(\d+)\s*(шт|таб|зуб|флак|инъек|укол|сут|раз|л\b|литр)", p) or re.search(r"\b(\d+)\b", p)
     if m:
         return max(1, int(m.group(1)))
     for w, n in NUM_WORDS.items():
@@ -110,7 +110,7 @@ def _pick(phrase: str, prices: PriceList) -> tuple[str | None, float, list[str]]
     conf = 0.8 if top >= 0.9 and top - second >= 0.05 else (0.6 if top >= 0.75 and top - second >= 0.1 else 0.45)
     code = cands[0]
     low = phrase.lower()
-    if "наркоз" in low and EXTEND_RE.search(low):
+    if "наркоз" in low and EXTEND_RE.search(low) and "V042" in prices.items:
         code, conf = "V042", 0.8
     return code, conf, cands
 

@@ -12,3 +12,19 @@ receipt:
   vat_code: 1               # без НДС
   payment_subject: service
   payment_mode: full_payment
+
+# Как бот говорит о бизнесе и персонале
+business_gen: ветклиники
+subject_title: Питомец
+staff: {nom: врач, dat: врачу, gen: врача, icon: "🩺"}
+speech_hint: "Врач ветклиники диктует изменения сметы, например: по Ричу, синулокс 250 мг, семь таблеток; наркоз ещё 30 минут."
+parse_hints: |
+  - «два зуба, один сложный» значит одна сложная и одна простая позиция.
+  - «хозяин принёс анализы», «по Ричу» это notes. «воротник не нужен, свой принесли» это item.
+# если работу откладывают на отдельный визит, понадобится снова наркоз и подготовка
+defer_extra_codes: [V040, V022, V041]
+demo:
+  - {id: SF-0042, client: Анна, subject: Рич, email: demo-anna@example.com, codes: [V040, V022, V041, V030, V033, V073]}
+  - {id: SF-0043, client: Олег, subject: Тимофей, email: demo-oleg@example.com, codes: [V010, V011, V016, V050, V062]}
+staff_example: "По Ричу: два зуба под удаление, один сложный, наркоз на полчаса дольше, синулокс 7 таблеток"
+code_example: V032 1
