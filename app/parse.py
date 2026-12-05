@@ -104,7 +104,7 @@ def _pick(phrase: str, prices: PriceList) -> tuple[str | None, float, list[str]]
         return None, 0.0, []
     cands = [it.code for _, it in scored]
     top = scored[0][0]
-    if top < 0.5:
+    if top < 0.5 or (len(phrase.split()) == 1 and top < 0.6):  # одно слово без явного совпадения: «четвёртую»
         return None, 0.0, cands  # похоже на пояснение, а не на работу из прайса
     second = scored[1][0] if len(scored) > 1 else 0.0
     conf = 0.8 if top >= 0.9 and top - second >= 0.05 else (0.6 if top >= 0.75 and top - second >= 0.1 else 0.45)

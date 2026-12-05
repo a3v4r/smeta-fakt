@@ -52,3 +52,11 @@ def test_doctor_comments_are_notes(prices):
     assert not r.unsure
     assert r.notes == ["хозяин принёс свежие анализы", "свой принесли"]
     assert total(lines(r, prices)) == 4_100_00
+
+
+def test_whisper_text(prices):
+    text = ("два зуба под удаление, верхнюю, четвёртую, прямоляр справа, там сложная и нижняя резец, простое, "
+            "наркоз продлевая минуту на 30, надом, синулекс, семь таблеток.")
+    r = parse_rules(text, prices)
+    assert not r.unsure
+    assert total(lines(r, prices)) == 5_130_00
