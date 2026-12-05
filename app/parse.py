@@ -22,10 +22,12 @@ TENS = {"двадцать": 20, "тридцать": 30, "сорок": 40, "пя�
 COLLECTIVE = {"двое": 2, "трое": 3, "четверо": 4, "пятеро": 5, "оба": 2, "обе": 2, "обеих": 2, "пару": 2, "пара": 2}
 NUM_WORDS = {**UNITS, **TEENS, **TENS, **COLLECTIVE}
 SKIP_RE = re.compile(r"^(по \w+|на ?дом|ещё|еще|также|и|(?:тоже )?(?:меняем|делаем|ставим|заменить))$")  # «По Ричу», «меняем»
-MINUTE_WORDS = {"полтора часа": 90, "четверть часа": 15, "полчаса": 30, "час": 60}   # длинные раньше коротких
+MINUTE_WORDS = {"полтора часа": 90, "четверть часа": 15, "пол часа": 30, "пол-часа": 30, "полчаса": 30}  # длинные раньше коротких
 NEGATIVE = re.compile(
-    r"\bне\s+(?:делал\w*|делаем|нуж\w*|надо|понадоб\w*|стал\w*|будем|трога\w*|меня\w*|продлева\w*|ставим|ставил\w*)"
-    r"|\b(?:отмен\w*|убира\w*|убрать|убрали|минус|отказал\w*)")
+    r"\bне\s+(?:с?дела\w*|нуж\w*|надо|понадоб\w*|потребова\w*|стал\w*|буд\w*|провод\w*|провел\w*|провёл\w*"
+    r"|трога\w*|меня\w*|продлева\w*|став\w*|постав\w*)"
+    r"|\b(?:отмен\w*|убира\w*|убрать|убрали|минус|отказал\w*)|\bобо(?:шл|йд)\w*\s+без")
+SAME_RE = re.compile(r"\b(?:тоже|также)\b")
 POSITIVE = re.compile(r"\b(?:добав\w*|бер[её]м|сделали|делаем|меняем|поменяли|ставим|поставили|назнач\w*|продл\w*|будет|нужн[оаы]?)\b")
 CODE_RE = re.compile(r"\b([VA]\d{3})\s*[x×*]?\s*(\d+)?", re.I)
 
@@ -52,23 +54,56 @@ class Parsed:
 
 
 def split_phrases(text: str) -> list[str]:
-    text = re.sub(r"\s+", " ", text.strip())
-    parts = re.split(r"[,.;\n]| и (?=[а-яё])| плюс ", text, flags=re.I)
-    return [p.strip(" -:") for p in parts if len(p.strip(" -:")) > 2]
+    return [p for p, _ in split_sentences(text)]
+
+
+def split_sentences(text: str) -> list[tuple[str, int]]:
+    """Фразы и номер предложения каждой: знак отмены не переходит через точку."""
+    out = []
+    for n, sent in enumerate(re.split(r"[.!?\n]+", text)):
+        sent = re.sub(r"\s+", " ", sent.strip())
+        for p in re.split(r"[,;]| и (?=[а-яё])| плюс ", sent, flags=re.I):
+            if len(p.strip(" -:")) > 2:
+                out.append((p.strip(" -:"), n))
+    return out
 
 
 def detect_kind(text: str) -> str:
     return "decrease" if NEGATIVE.search(text.lower()) else "increase"
 
 
-def phrase_kind(phrase: str, prev: str) -> str:
-    """Знак одной фразы. Без явных слов фраза наследует знак прошлой: «ЭКГ не делали, биохимию тоже»."""
+def explicit_kind(phrase: str) -> str | None:
     low = phrase.lower()
     if NEGATIVE.search(low):
         return "decrease"
     if POSITIVE.search(low):
         return "increase"
-    return prev
+    if SAME_RE.search(low):
+        return "same"
+    return None
+
+
+def assign_kinds(phrases: list[str], sentences: list[int]) -> list[str]:
+    """Знак каждой фразы.
+
+    Явные слова («не делали», «добавили») решают сами. «Тоже» повторяет знак прошлой фразы.
+    Фраза без слов берёт знак следующей фразы того же предложения («ЭКГ и биохимию не делали»),
+    иначе прошлой фразы того же предложения. В новом предложении без слов знак «доплата»:
+    «ЭКГ не делали. Синулокс семь таблеток» даёт смешанное сообщение, и агент спросит человека.
+    """
+    exp = [explicit_kind(p) for p in phrases]
+    out: list[str] = []
+    for i, e in enumerate(exp):
+        if e in ("decrease", "increase"):
+            out.append(e)
+        elif e == "same" and out:
+            out.append(out[-1])
+        else:
+            nxt = next((exp[j] for j in range(i + 1, len(exp)) if sentences[j] == sentences[i]
+                        and exp[j] in ("decrease", "increase")), None)
+            prev = out[-1] if out and sentences[i - 1] == sentences[i] else None
+            out.append(nxt or prev or "increase")
+    return out
 
 
 def overall_kind(kinds: list[str]) -> str:
@@ -95,6 +130,11 @@ def extract_minutes(phrase: str) -> int | None:
     for w, m in MINUTE_WORDS.items():
         if re.search(rf"\b{w}", p):
             return m
+    h = re.search(r"\b(\d+)\s*час", p)
+    if h:
+        return int(h.group(1)) * 60
+    if re.search(r"\bчас", p):
+        return 60
     m = re.search(r"(\d+)\s*мин", p) or re.search(r"мин\w*\s+на\s+(\d+)", p)
     if m:
         return int(m.group(1))
@@ -120,21 +160,23 @@ def parse_codes(text: str, prices: PriceList) -> Parsed | None:
     found = CODE_RE.findall(text)
     if not found:
         return None
-    items, kinds, prev = [], [], "increase"
-    for seg in re.split(r"[,;\n]", text):
-        prev = phrase_kind(seg, prev)
+    segs = split_sentences(text)
+    seg_kinds = assign_kinds([s for s, _ in segs], [n for _, n in segs])
+    items, kinds = [], []
+    for (seg, _), k in zip(segs, seg_kinds):
         for code, qty in CODE_RE.findall(seg):
             code = code.upper()
             if code in prices.items:
                 items.append(ParsedItem(phrase=code, code=code, qty=int(qty or 1), confidence=1.0))
-                kinds.append(prev)
+                kinds.append(k)
     return Parsed(kind=overall_kind(kinds), items=items) if items else None
 
 
 EXTEND_RE = re.compile(r"дольше|ещ[её]|продл|дополнит")
 TOOTH_MOD_RE = re.compile(r"^(?:из них\s+|там\s+|он\s+|она\s+)?(?:(\w+)\s+)?(сложн|прост)\w*$")
 TOOTH_NAME_RE = re.compile(r"премоляр|моляр|резц|резец|клык")
-NAMED_QTY_RE = re.compile(r"\b(\d+)\s+(?:премоляр|моляр|резц|резец|клык)")
+# «два моляра», «3 резца»: счётная форма. «верхний 4 премоляр» это номер зуба, а не количество
+NAMED_QTY_RE = re.compile(r"\b(\d+)\s+(?:премоляр(?:а|ов)|моляр(?:а|ов)|резц(?:а|ов)|клык(?:а|ов))\b")
 TOOTH_CODES = {"сложн": "V032", "прост": "V031"}
 
 
@@ -166,9 +208,10 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
     items: list[ParsedItem] = []
     notes: list[str] = []
     kinds: dict[int, str] = {}   # id(позиции) → знак её фразы
+    segs = split_sentences(text)
+    phrases = [s for s, _ in segs]
     kind = "increase"
-    for phrase in split_phrases(text):
-        kind = phrase_kind(phrase, kind)
+    for phrase, kind in zip(phrases, assign_kinds(phrases, [n for _, n in segs])):
         mod = TOOTH_MOD_RE.match(phrase.lower())
         prev = items[-1] if items else None
         if mod and prev and prev.code in ("V031", "V032"):
@@ -180,13 +223,16 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
                 # «нижний резец, простое»: уточнение к прошлому зубу
                 items.append(ParsedItem(phrase=f"{prev.phrase}, {phrase}", code=code, qty=prev.qty, confidence=0.8,
                                         candidates=[code, other]))
+                kinds[id(items[-1])] = kinds.get(id(prev), kind)
                 continue
             # «два зуба под удаление, один сложный»: делим количество между простым и сложным
             items.append(ParsedItem(phrase=f"{prev.phrase}, {phrase}", code=code, qty=n, confidence=0.8,
                                     candidates=[code, other]))
+            kinds[id(items[-1])] = kinds.get(id(prev), kind)
             if prev.qty - n > 0:
                 items.append(ParsedItem(phrase=f"{prev.phrase}, остальные", code=other, qty=prev.qty - n,
                                         confidence=0.8, candidates=[other, code]))
+                kinds[id(items[-1])] = kinds.get(id(prev), kind)
             continue
         if SKIP_RE.match(phrase.lower()):
             continue

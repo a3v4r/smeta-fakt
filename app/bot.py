@@ -100,7 +100,7 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
             f"Текущая смета: <b>{cur or 'не выбрана'}</b>. Пишите изменения обычным текстом, например:\n"
             f"<i>{html.escape(agent.cfg.staff_example)}</i>\n\n"
             f"Ссылки для клиентов:\n{links or 'нет'}\n\n"
-            "/demo демо-сметы, /log журнал, /stats итоги смены, /client стать клиентом",
+            "/demo демо-сметы, /log журнал, /stats итоги смены, /unbind SF-… отвязать клиента, /client стать клиентом",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
             disable_web_page_preview=True,
         )
@@ -112,12 +112,13 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         if not est:
             await m.answer("Смета не найдена. Проверьте ссылку от клиники.")
             return
-        if est["client_chat_id"] and est["client_chat_id"] != m.chat.id:
+        if est["client_chat_id"] and est["client_chat_id"] != m.chat.id and not is_staff(m.chat.id):
             # смету уже открыл другой чат: чужой номер сметы не даёт перехватить клиента
             store.log(est_id, "смету пытались открыть из другого чата", detail=m.chat.id)
             await m.answer("Эта смета уже открыта в другом чате. Если это ваша смета, обратитесь в клинику.")
             await agent.notify.staff(f"{est_id}: смету пытались открыть из другого чата Telegram. "
-                                     "Если клиент сменил аккаунт, привяжите его заново через администратора.")
+                                     f"Если клиент сменил аккаунт, отвяжите старый чат: /unbind {est_id}, "
+                                     "и попросите клиента открыть ссылку снова.")
             return
         store.set_client_chat(est_id, m.chat.id)
         if not is_staff(m.chat.id):
@@ -145,10 +146,24 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         store.set_chat(m.chat.id, mode="client")
         await m.answer("Теперь этот чат пишет как клиент. Вернуться: /staff")
 
+    @r.message(Command("unbind"))
+    async def unbind(m: Message, command: CommandObject) -> None:
+        if not is_staff(m.chat.id):
+            return
+        est_id = (command.args or "").strip().upper()
+        if not store.estimate(est_id):
+            await m.answer("Нет такой сметы. Пример: /unbind SF-1042")
+            return
+        store.set_client_chat(est_id, None)
+        store.log(est_id, "человек: отвязал чат клиента")
+        await m.answer(f"{est_id}: чат клиента отвязан. Клиент может открыть ссылку заново.")
+
     @r.message(Command("demo"))
     async def demo(m: Message) -> None:
         if not is_staff(m.chat.id):
             return
+        for task in list(agent._tasks):   # отложенные проверки старого прогона не должны трогать новые сметы
+            task.cancel()
         seed(store, agent.prices, agent.cfg.demo)
         store.set_chat(m.chat.id, staff=1, mode="staff")
         await staff_menu(m)
@@ -182,7 +197,7 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
             f"Доплат получено: {rub_human(s['extra_paid_kop'])}\n"
             f"Ссылок на доплату: {s['extra_sent']}\n"
             f"Возвращено: {rub_human(s['refunds_kop'])} ({s['refunds']} возвр.)\n"
-            f"Вызовов MCP ЮKassa: {s['mcp_calls']}\n"
+            f"Действий через MCP ЮKassa: {s['mcp_calls']}\n"
             f"Нажатий людей: {s['human_clicks']}"
         )
 
@@ -265,7 +280,10 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
             if not est_id:
                 await agent.notify._send(chat_id, "По какой смете? Выберите в /staff или начните с номера сметы.", None)
                 return
-            store.set_chat(chat_id, current_est=est_id)
+            if ch is None:
+                store.set_chat(chat_id, current_est=est_id, staff=1, mode="staff")
+            else:
+                store.set_chat(chat_id, current_est=est_id)
             if voice:
                 store.log(est_id, f"голосовое {agent.cfg.staff.gen} распознано (Whisper)", detail=text)
             await agent.on_doctor_text(est_id, text)

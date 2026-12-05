@@ -21,6 +21,10 @@ class McpError(Exception):
     """Ошибка MCP-сервера или инструмента."""
 
 
+class McpMaybeDone(McpError):
+    """Запрос ушёл, но ответа нет (таймаут, обрыв): операция в ЮKassa могла пройти. Повторять вслепую нельзя."""
+
+
 class YooKassaMcp:
     def __init__(self, url: str, token: str, timeout: float = 30.0) -> None:
         self._url = url
@@ -78,6 +82,8 @@ class YooKassaMcp:
         assert msg is not None
         if "error" in msg:
             raise McpError(f"{method}: {msg['error']}")
+        if not isinstance(msg.get("result"), dict):
+            raise McpError(f"{method}: пустой ответ MCP")
         return msg.get("result")
 
     async def _ensure_session(self) -> None:
@@ -176,8 +182,10 @@ class _SessionExpired(Exception):
 
 
 def _transport_error(tool: str, e: Exception) -> McpError:
-    if isinstance(e, httpx.TimeoutException):
-        return McpError(f"{tool}: ЮKassa не ответила вовремя, операция могла пройти, проверьте в личном кабинете")
+    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return McpError(f"{tool}: нет соединения с ЮKassa")   # запрос не ушёл, повтор безопасен
+    if isinstance(e, (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError)):
+        return McpMaybeDone(f"{tool}: ЮKassa не ответила вовремя, операция могла пройти")
     if isinstance(e, httpx.HTTPStatusError):
         return McpError(f"{tool}: HTTP {e.response.status_code}")
     return McpError(f"{tool}: {type(e).__name__}: {e}")

@@ -104,7 +104,7 @@ class Store:
         rows = self.db.execute("SELECT * FROM estimate_items WHERE estimate_id=?", (est_id,)).fetchall()
         return [Line(r["code"], r["name"], r["qty"], r["price_kop"]) for r in rows]
 
-    def set_client_chat(self, est_id: str, chat_id: int) -> None:
+    def set_client_chat(self, est_id: str, chat_id: int | None) -> None:
         self.db.execute("UPDATE estimates SET client_chat_id=? WHERE id=?", (chat_id, est_id))
         self.db.commit()
 
@@ -240,7 +240,7 @@ class Store:
         q = lambda sql: self.db.execute(sql).fetchone()[0] or 0  # noqa: E731
         return {
             "extra_paid_kop": q("SELECT SUM(amount_kop) FROM payments WHERE kind='extra' AND status='succeeded'"),
-            "extra_sent": q("SELECT COUNT(*) FROM payments WHERE kind='extra' AND replaced=0"),
+            "extra_sent": q("SELECT COUNT(*) FROM payments WHERE kind='extra' AND replaced=0 AND status<>'canceled'"),
             "refunds_kop": q("SELECT SUM(amount_kop) FROM refunds WHERE status='succeeded'"),
             "refunds": q("SELECT COUNT(*) FROM refunds WHERE status='succeeded'"),
             "mcp_calls": q("SELECT COUNT(*) FROM events WHERE tool<>''"),

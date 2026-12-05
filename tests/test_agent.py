@@ -292,7 +292,7 @@ def test_client_without_item_defers_it():
 
 def test_mixed_message_asks_staff(env):
     agent, store, mcp, notify = env
-    assert run(agent.on_doctor_text("SF-0042", "V070 7, V033 не делали")) is None
+    assert run(agent.on_doctor_text("SF-0042", "V070 7 добавили, V033 не делали")) is None
     assert "двумя" in notify.last("staff")[1] and mcp.calls == []
 
 
@@ -442,3 +442,157 @@ def test_numerals(text, code, qty):
     prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
     p = parse_rules(text, prices)
     assert [(i.code, i.qty) for i in p.items] == [(code, qty)]
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("V016 1, V011 1 не делали", "decrease"),
+    ("ЭКГ и биохимию не делали", "decrease"),
+    ("ЭКГ не делали. Синулокс семь таблеток на дом.", "mixed"),
+    ("рентген не сделали", "decrease"),
+    ("рентгена не будет", "decrease"),
+    ("узи не проводили", "decrease"),
+    ("наркоз не потребовался", "decrease"),
+    ("обошлись без наркоза", "decrease"),
+])
+def test_sign_of_phrases(text, kind):
+    from app.parse import parse_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    assert parse_rules(text, prices).kind == kind
+
+
+@pytest.mark.parametrize("text,code,qty", [
+    ("наркоз ещё пол часа", "V042", 2),
+    ("наркоз продлили на два часа", "V042", 8),
+    ("верхний 4 премоляр, сложное", "V032", 1),
+])
+def test_minutes_and_teeth(text, code, qty):
+    from app.parse import parse_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    assert [(i.code, i.qty) for i in parse_rules(text, prices).items] == [(code, qty)]
+
+
+def test_refund_timeout_finds_lost_refund_without_second_refund(env):
+    from app.pay.mcp import McpMaybeDone
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0043", "ЭКГ не делали"))
+    orig = mcp.create_refund
+
+    async def lost(payment_id, amount, description, receipt=None):
+        await orig(payment_id, amount, description, receipt)   # в ЮKassa возврат создан, ответ потерян
+        raise McpMaybeDone("timeout")
+    mcp.create_refund = lost
+    run(agent.admin_refund(cid))
+    assert len(mcp.refunds) == 1
+    assert store.change(cid)["status"] == "refunding"          # нашёл возврат в get_refunds и взял его
+    run(agent.admin_refund(cid))                               # повторное нажатие ничего не создаёт
+    assert len(mcp.refunds) == 1
+
+
+def test_refund_timeout_not_found_asks_admin(env):
+    from app.pay.mcp import McpMaybeDone
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0043", "ЭКГ не делали"))
+
+    async def lost(*a, **k):
+        raise McpMaybeDone("timeout")
+    mcp.create_refund = lost
+    run(agent.admin_refund(cid))
+    assert store.change(cid)["status"] == "needs_admin"
+    assert "Проверьте в личном кабинете" in notify.last("admin")[1]
+
+
+def test_payment_timeout_gives_no_retry_button(env):
+    from app.pay.mcp import McpMaybeDone
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7"))
+
+    async def lost(*a, **k):
+        raise McpMaybeDone("timeout")
+    mcp.create_payment = lost
+    run(agent.client_agree(cid, 111))
+    assert notify.last("client")[2] is None                    # кнопки «Согласен» снова нет: платёж мог пройти
+    assert f"cancel:{cid}" in str(notify.last("admin")[2])
+
+
+def test_cancel_while_payment_is_created_sends_no_link(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7"))
+    orig = mcp.create_payment
+
+    async def slow(*a, **k):
+        store.update_change(cid, status="cancelled")           # администратор отменил, пока ЮKassa отвечала
+        return await orig(*a, **k)
+    mcp.create_payment = slow
+    run(agent.client_agree(cid, 111))
+    assert not any("checkout" in m[1] for m in notify.log if m[0] == "client")
+    assert store.stats()["extra_sent"] == 0
+
+
+def test_llm_and_rules_differ_in_codes_asks_doctor(env):
+    agent, store, mcp, notify = env
+
+    class Brain:
+        async def parse_doctor(self, text, prices):
+            from app.parse import Parsed, ParsedItem
+            return Parsed("increase", [ParsedItem("удаление", "V031", 1, 0.9)])
+    agent.brain = Brain()
+    parsed, mode = run(agent._parse("SF-0042", "удалили моляр"))
+    assert parsed.unsure
+
+
+@pytest.mark.parametrize("text,intent", [
+    ("да", "agree"),
+    ("Да, согласен, присылайте ссылку", "agree"),
+    ("давайте только синулокс", "question"),
+    ("не согласен", "question"),
+    ("да, но дорого", "question"),
+])
+def test_agree_is_strict(text, intent):
+    from app.agent import _intent_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    lines = [prices.line(c, 1) for c in ("V032", "V070")]
+    assert _intent_rules(text, lines, prices)["intent"] == intent
+
+
+def test_double_defer_ok_sends_offer_once(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V031 2, V032 1"))
+    run(agent.admin_approve(cid))
+    run(agent.client_text(111, "резец потом"))
+    run(agent.doctor_defer(cid, "V031", True))
+    n = len(notify.log)
+    run(agent.doctor_defer(cid, "V031", True))
+    assert len(notify.log) == n
+
+
+def test_price_question_gets_table_from_code(env):
+    agent, store, mcp, notify = env
+
+    class Brain:
+        async def client_intent(self, text, lines):
+            return {"intent": "question", "codes": []}
+
+        async def answer_question(self, text, pet, lines):
+            return "Синулокс нужен, чтобы не было воспаления."
+
+        async def parse_doctor(self, text, prices):
+            return None
+
+        async def explain_change(self, *a):
+            return None
+    agent.brain = Brain()
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7"))
+    run(agent.client_text(111, "а сколько стоит синулокс?"))
+    msg = notify.last("client")[1]
+    assert "воспаления" in msg and "Цены по прайсу" in msg and "630 ₽" in msg
+
+
+def test_reseed_unbinds_client(tmp_path):
+    from app.seed import seed
+    cfg = load_clinic(ROOT / "clinics" / "vet" / "config.yaml")
+    prices = PriceList.load(cfg.price_file)
+    store = Store(tmp_path / "u.db")
+    seed(store, prices, cfg.demo)
+    store.set_client_chat(cfg.demo[0].id, 555)
+    seed(store, prices, cfg.demo)
+    assert store.estimate(cfg.demo[0].id)["client_chat_id"] is None
