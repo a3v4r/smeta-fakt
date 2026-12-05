@@ -36,3 +36,11 @@ def test_codes_direct(prices):
     r = parse_codes("V032 1, V031 1, V042 2, V070 7", prices)
     assert total(lines(r, prices)) == 5_130_00
 
+
+
+def test_demo_voice_text(prices):
+    text = ("По Ричу. Два зуба под удаление: верхний четвёртый премоляр справа, там сложное, и нижний резец, простое. "
+            "Наркоз продлеваем минут на тридцать. На дом синулокс двести пятьдесят, семь таблеток.")
+    r = parse_rules(text, prices)
+    assert not r.unsure
+    assert total(lines(r, prices)) == 5_130_00

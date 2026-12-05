@@ -13,8 +13,10 @@ from app.pricing import PriceList
 NUM_WORDS = {
     "один": 1, "одна": 1, "одно": 1, "одного": 1, "два": 2, "две": 2, "двух": 2, "три": 3, "трёх": 3, "трех": 3,
     "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9, "десять": 10,
-    "четырнадцать": 14, "пару": 2, "пара": 2,
+    "четырнадцать": 14, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
+    "пару": 2, "пара": 2,
 }
+SKIP_RE = re.compile(r"^по \w+$")  # «По Ричу»: обращение, а не позиция
 MINUTE_WORDS = {"полчаса": 30, "час": 60, "полтора часа": 90, "четверть часа": 15}
 NEGATIVE = re.compile(r"\b(не делали|не делаем|не нужн\w*|не понадоб\w*|отмен\w*|убира\w*|убрать|минус|без)\b")
 CODE_RE = re.compile(r"\b([VA]\d{3})\s*[x×*]?\s*(\d+)?", re.I)
@@ -59,8 +61,8 @@ def extract_minutes(phrase: str) -> int | None:
     if m:
         return int(m.group(1))
     for w, n in NUM_WORDS.items():
-        if re.search(rf"\b{w}\b\s*(десят\w*\s*)?мин", p):
-            return n * 10 if "десят" in p else n
+        if re.search(rf"\b{w}\b\s*мин|мин\w*\s+на\s+{w}\b", p):
+            return n
     return None
 
 
@@ -89,7 +91,8 @@ def parse_codes(text: str, prices: PriceList) -> Parsed | None:
 
 
 EXTEND_RE = re.compile(r"дольше|ещ[её]|продл|дополнит")
-TOOTH_MOD_RE = re.compile(r"^(?:из них\s+)?(\w+)\s+(сложн|прост)\w*$")
+TOOTH_MOD_RE = re.compile(r"^(?:из них\s+|там\s+|он\s+|она\s+)?(?:(\w+)\s+)?(сложн|прост)\w*$")
+TOOTH_NAME_RE = re.compile(r"премоляр|моляр|резц|резец|клык")
 TOOTH_CODES = {"сложн": "V032", "прост": "V031"}
 
 
@@ -119,21 +122,33 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
         mod = TOOTH_MOD_RE.match(phrase.lower())
         prev = items[-1] if items else None
         if mod and prev and prev.code in ("V031", "V032"):
-            # «два зуба под удаление, один сложный»: делим количество между простым и сложным
-            n = NUM_WORDS.get(mod.group(1)) or (int(mod.group(1)) if mod.group(1).isdigit() else 1)
             code = TOOTH_CODES[mod.group(2)]
             other = "V031" if code == "V032" else "V032"
-            rest = prev.qty - n
+            n = NUM_WORDS.get(mod.group(1) or "") or (int(mod.group(1)) if (mod.group(1) or "").isdigit() else 0)
             items.pop()
+            if not n:
+                # «нижний резец, простое»: уточнение к прошлому зубу
+                items.append(ParsedItem(phrase=f"{prev.phrase}, {phrase}", code=code, qty=prev.qty, confidence=0.8,
+                                        candidates=[code, other]))
+                continue
+            # «два зуба под удаление, один сложный»: делим количество между простым и сложным
             items.append(ParsedItem(phrase=f"{prev.phrase}, {phrase}", code=code, qty=n, confidence=0.8,
                                     candidates=[code, other]))
-            if rest > 0:
-                items.append(ParsedItem(phrase=f"{prev.phrase}, остальные", code=other, qty=rest, confidence=0.8,
-                                        candidates=[other, code]))
+            if prev.qty - n > 0:
+                items.append(ParsedItem(phrase=f"{prev.phrase}, остальные", code=other, qty=prev.qty - n,
+                                        confidence=0.8, candidates=[other, code]))
+            continue
+        if SKIP_RE.match(phrase.lower()):
             continue
         code, conf, cands = _pick(phrase, prices)
         minutes = extract_minutes(phrase)
         qty = extract_qty(phrase)
+        if prev and prev.code and conf < 0.6 and qty > 1 and not minutes:
+            # «синулокс, семь таблеток»: количество относится к прошлой позиции
+            prev.qty, prev.phrase = qty, f"{prev.phrase}, {phrase}"
+            continue
+        if code in ("V031", "V032") and TOOTH_NAME_RE.search(phrase.lower()):
+            qty = 1  # назван конкретный зуб: «два зуба под удаление: премоляр…» дальше перечисляет по одному
         if code and prices.get(code).minutes_per_unit and minutes:
             qty = prices.qty_from_minutes(code, minutes)
         items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=conf, minutes=minutes, candidates=cands))
