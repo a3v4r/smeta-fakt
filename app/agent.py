@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 from dataclasses import dataclass
 from typing import Protocol
@@ -104,6 +105,8 @@ class Agent:
 
     async def admin_approve(self, cid: int, who: str = "администратор") -> None:
         ch = self.store.change(cid)
+        if ch["status"] != "needs_admin":
+            return  # повторное нажатие
         self.store.update_change(cid, approved_kop=ch["total_kop"], approved_by=who)
         self.store.log(ch["estimate_id"], "человек: администратор подтвердил доплату", detail=rub_human(ch["total_kop"]))
         await self.send_to_client(cid)
@@ -140,6 +143,7 @@ class Agent:
         amount = total(lines)
         approved = ch["approved_kop"]
         if amount > self.cfg.auto_limit_rub * 100 and approved is not None and amount > approved:
+            self.store.update_change(cid, status="needs_admin")
             await self.notify.client(chat_id, "Сумма выросла, нужно подтверждение администратора. Напишем вам.")
             await self.notify.admin(f"{est_id}: сумма выросла до {rub_human(amount)}.", [[("Отправить клиенту", f"approve:{cid}")]])
             return
@@ -182,7 +186,7 @@ class Agent:
         ch = self.store.last_change(est["id"])
         if not ch or ch["status"] not in ("sent", "disputed", "split_offered"):
             await self.notify.client(chat_id, "Передал ваше сообщение врачу.")
-            await self.notify.staff(f"{est['id']}, сообщение клиента: {text}")
+            await self.notify.staff(f"{est['id']}, сообщение клиента: {html.escape(text)}")
             return
         lines = self.store.change_lines(ch["id"])
         intent = None
@@ -221,7 +225,7 @@ class Agent:
                     log.warning("LLM answer failed: %s", e)
             answer = answer or "Передал вопрос врачу, он ответит в этом чате."
             await self.notify.client(chat_id, answer, [[(f"Согласен, {rub_human(total(lines))}", f"agree:{ch['id']}")]])
-            await self.notify.staff(f"{est['id']}, вопрос клиента: {text}")
+            await self.notify.staff(f"{est['id']}, вопрос клиента: {html.escape(text)}")
 
     async def doctor_defer(self, cid: int, code: str, allowed: bool) -> None:
         ch = self.store.change(cid)
@@ -277,6 +281,9 @@ class Agent:
 
     async def admin_refund(self, cid: int) -> None:
         ch = self.store.change(cid)
+        if ch["status"] != "needs_admin":
+            return  # повторное нажатие
+        self.store.update_change(cid, status="refunding")
         est_id = ch["estimate_id"]
         est = self.store.estimate(est_id)
         prepay = self.store.prepay(est_id)
@@ -300,6 +307,32 @@ class Agent:
         if r.get("status") == "succeeded":
             await self._refund_done(r["id"])
 
+    # 0. Предоплата по смете (до начала работ)
+
+    async def send_prepay(self, est_id: str, chat_id: int) -> None:
+        est = self.store.estimate(est_id)
+        lines = self.store.estimate_lines(est_id)
+        rows = "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
+        head = f"Смета {est_id}, {est['pet']}:\n{rows}\n<b>Итого: {rub_human(total(lines))}</b>"
+        if self.store.prepay(est_id):
+            await self.notify.client(chat_id, head + "\n\nПредоплата получена. Если по ходу работ что-то изменится, напишем сюда.")
+            return
+        pending = [p for p in self.store.payments(est_id) if p["kind"] == "prepay" and p["status"] == "pending"]
+        if pending:
+            url = pending[-1]["url"]
+        else:
+            try:
+                p = await self.mcp.create_payment(rub(total(lines)), f"{est_id} предоплата",
+                                                  receipt=self._receipt(est["client_email"], lines))
+            except McpError as e:
+                self.store.log(est_id, "ошибка ЮKassa", "create_payment", str(e))
+                await self.notify.client(chat_id, head + "\n\nНе удалось создать ссылку, администратор свяжется с вами.")
+                return
+            self.store.add_payment(p, est_id, None, "prepay", total(lines))
+            self.store.log(est_id, "ссылка на предоплату", "create_payment", {"id": p["id"], "status": p["status"]})
+            url = p["confirmation_url"]
+        await self.notify.client(chat_id, head + "\n\nОплатите предоплату по ссылке:", [[("Оплатить", "url:" + url)]])
+
     # 5. Наблюдение за платежами и возвратами
 
     async def watch_forever(self) -> None:
@@ -315,6 +348,7 @@ class Agent:
             info = await self.mcp.get_payment(p["id"])
             status = info.get("status")
             if status == p["status"]:
+                await self._maybe_remind(p)
                 continue
             self.store.update_payment(p["id"], status=status, payment_method_id=info.get("payment_method_id"))
             self.store.log(p["estimate_id"], f"платёж {status}", "get_payment", {"id": p["id"], "сумма": rub_human(p["amount_kop"])})
@@ -329,10 +363,30 @@ class Agent:
                 if info.get("status") == "succeeded":
                     await self._refund_done(r["id"])
 
+    async def _maybe_remind(self, p) -> None:
+        """Клиент не оплатил доплату: не больше reminders_max напоминаний с интервалом remind_seconds."""
+        if p["kind"] != "extra" or p["replaced"] or p["reminders"] >= self.cfg.reminders_max:
+            return
+        from datetime import datetime, timezone
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(p["created_at"])).total_seconds()
+        if age < self.cfg.remind_seconds * (p["reminders"] + 1):
+            return
+        est = self.store.estimate(p["estimate_id"])
+        self.store.update_payment(p["id"], reminders=p["reminders"] + 1)
+        self.store.log(est["id"], f"напоминание клиенту {p['reminders'] + 1} из {self.cfg.reminders_max}")
+        if est["client_chat_id"]:
+            await self.notify.client(est["client_chat_id"],
+                                     f"Напоминаем про доплату {rub_human(p['amount_kop'])} по {est['pet']}.",
+                                     [[("Оплатить", "url:" + p["url"])]] if p["url"] else None)
+        if p["reminders"] + 1 >= self.cfg.reminders_max:
+            await self.notify.admin(f"{est['id']}: клиент не оплатил доплату после {self.cfg.reminders_max} напоминаний. Позвоните ему.")
+
     async def _payment_done(self, p) -> None:
         est = self.store.estimate(p["estimate_id"])
         if p["kind"] == "prepay":
-            await self.notify.staff(f"{est['id']}: предоплата {rub_human(p['amount_kop'])} получена.")
+            await self.notify.staff(f"{est['id']}, {est['pet']}: предоплата {rub_human(p['amount_kop'])} получена.")
+            if est["client_chat_id"]:
+                await self.notify.client(est["client_chat_id"], f"Предоплата {rub_human(p['amount_kop'])} получена, спасибо.")
             return
         if p["replaced"]:
             self.store.log(est["id"], "оплачена заменённая ссылка: возможна переплата")
@@ -408,7 +462,7 @@ class Agent:
 
     def _table(self, lines: list[Line], phrases: list[str]) -> str:
         return "\n".join(
-            f"• «{ph}» → {ln.code} {ln.name} × {ln.qty} = {rub_human(ln.total_kop)}" for ln, ph in zip(lines, phrases)
+            f"• «{html.escape(ph)}» → {ln.code} {ln.name} × {ln.qty} = {rub_human(ln.total_kop)}" for ln, ph in zip(lines, phrases)
         )
 
     @staticmethod
@@ -418,7 +472,7 @@ class Agent:
         rows = []
         for i in unsure:
             c = ", ".join(i.candidates[:3]) if i.candidates else "нет вариантов"
-            rows.append(f"• «{i.phrase}»: не уверен (варианты: {c})")
+            rows.append(f"• «{html.escape(i.phrase)}»: не уверен (варианты: {c})")
         return "Уточните, пришлите коды, например «V032 1»:\n" + "\n".join(rows)
 
 

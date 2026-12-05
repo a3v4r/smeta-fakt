@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS refunds (
     id TEXT PRIMARY KEY, estimate_id TEXT, payment_id TEXT, change_id INTEGER,
     amount_kop INTEGER, status TEXT, created_at TEXT
 );
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id INTEGER PRIMARY KEY, staff INTEGER DEFAULT 0, mode TEXT DEFAULT 'client', current_est TEXT
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, estimate_id TEXT,
     step TEXT, tool TEXT, detail TEXT
@@ -196,6 +199,21 @@ class Store:
         cols = ", ".join(f"{k}=?" for k in fields)
         self.db.execute(f"UPDATE refunds SET {cols} WHERE id=?", (*fields.values(), rid))
         self.db.commit()
+
+    # Чаты: кто персонал, в каком режиме чат (врач или клиент), с какой сметой работает врач
+
+    def chat(self, chat_id: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM chats WHERE chat_id=?", (chat_id,)).fetchone()
+
+    def set_chat(self, chat_id: int, **fields: Any) -> None:
+        self.db.execute("INSERT OR IGNORE INTO chats(chat_id) VALUES (?)", (chat_id,))
+        if fields:
+            cols = ", ".join(f"{k}=?" for k in fields)
+            self.db.execute(f"UPDATE chats SET {cols} WHERE chat_id=?", (*fields.values(), chat_id))
+        self.db.commit()
+
+    def staff_chats(self) -> list[int]:
+        return [r[0] for r in self.db.execute("SELECT chat_id FROM chats WHERE staff=1").fetchall()]
 
     def stats(self) -> dict[str, int]:
         q = lambda sql: self.db.execute(sql).fetchone()[0] or 0  # noqa: E731

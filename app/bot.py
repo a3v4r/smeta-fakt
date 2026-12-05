@@ -1,0 +1,245 @@
+"""Telegram: чат персонала (врач и администратор) и чат клиента в одном боте.
+
+Персонал: /staff. Клиент: ссылка вида t.me/<бот>?start=SF-0042.
+Для показа с одного аккаунта: /client переключает чат в роль клиента, /staff обратно.
+"""
+from __future__ import annotations
+
+import html
+import logging
+import re
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from app.agent import Agent, Buttons
+from app.config import ClinicConfig
+from app.pricing import rub_human
+from app.seed import seed
+from app.store import Store
+
+log = logging.getLogger(__name__)
+EST_RE = re.compile(r"\bSF-\d{4}\b", re.I)
+
+
+def keyboard(buttons: Buttons | None) -> InlineKeyboardMarkup | None:
+    if not buttons:
+        return None
+    rows = []
+    for row in buttons:
+        rows.append([
+            InlineKeyboardButton(text=t, url=d[4:]) if d.startswith("url:") else InlineKeyboardButton(text=t, callback_data=d)
+            for t, d in row
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class TgNotifier:
+    """Куда агент пишет: врачам, администраторам, клиенту."""
+
+    def __init__(self, bot: Bot, store: Store, cfg: ClinicConfig) -> None:
+        self.bot, self.store, self.cfg = bot, store, cfg
+
+    def _staff(self) -> list[int]:
+        return list(dict.fromkeys([*self.cfg.staff_chat_ids, *self.store.staff_chats()]))
+
+    def _admins(self) -> list[int]:
+        # для показа администратор сидит в том же чате персонала
+        return list(dict.fromkeys([*self.cfg.admin_chat_ids, *self.store.staff_chats()]))
+
+    async def _send(self, chat_id: int, text: str, buttons: Buttons | None) -> None:
+        try:
+            await self.bot.send_message(chat_id, text, reply_markup=keyboard(buttons), disable_web_page_preview=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("send to %s failed: %s", chat_id, e)
+
+    async def staff(self, text: str, buttons: Buttons | None = None) -> None:
+        for cid in self._staff():
+            await self._send(cid, "🩺 <i>Врачу</i>\n" + text, buttons)
+
+    async def admin(self, text: str, buttons: Buttons | None = None) -> None:
+        for cid in self._admins():
+            await self._send(cid, "🧾 <i>Администратору</i>\n" + text, buttons)
+
+    async def client(self, chat_id: int, text: str, buttons: Buttons | None = None) -> None:
+        ch = self.store.chat(chat_id)
+        prefix = "👤 <i>Клиенту</i>\n" if ch and ch["staff"] else ""
+        await self._send(chat_id, prefix + text, buttons)
+
+
+def build_router(agent: Agent, store: Store) -> Router:
+    r = Router()
+
+    def is_staff(chat_id: int) -> bool:
+        ch = store.chat(chat_id)
+        return bool(ch and ch["staff"]) or chat_id in agent.cfg.staff_chat_ids or chat_id in agent.cfg.admin_chat_ids
+
+    def est_list() -> str:
+        rows = []
+        for e in store.estimates():
+            pre = store.prepay(e["id"])
+            state = f"предоплата {rub_human(pre['amount_kop'])} ✅" if pre else "предоплаты нет"
+            client = "клиент в боте" if e["client_chat_id"] else "клиент не подключён"
+            rows.append(f"• <b>{e['id']}</b> {e['pet']}: {state}, {client}")
+        return "\n".join(rows) or "Смет нет. /demo создаст две демо-сметы."
+
+    async def staff_menu(m: Message) -> None:
+        me = await m.bot.get_me()
+        links = "\n".join(f"{e['id']}: t.me/{me.username}?start={e['id']}" for e in store.estimates())
+        buttons = [[InlineKeyboardButton(text=f"{e['id']} {e['pet']}", callback_data=f"est:{e['id']}")]
+                   for e in store.estimates()]
+        cur = store.chat(m.chat.id)["current_est"]
+        await m.answer(
+            f"<b>{agent.cfg.name}</b>, чат персонала.\n{est_list()}\n\n"
+            f"Текущая смета: <b>{cur or 'не выбрана'}</b>. Пишите изменения обычным текстом, например:\n"
+            "<i>По Ричу: два зуба под удаление, один сложный, наркоз на полчаса дольше, синулокс 7 таблеток</i>\n\n"
+            f"Ссылки для клиентов:\n{links or 'нет'}\n\n"
+            "/demo демо-сметы, /log журнал, /stats итоги смены, /client стать клиентом",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
+            disable_web_page_preview=True,
+        )
+
+    @r.message(CommandStart(deep_link=True))
+    async def start_client(m: Message, command: CommandObject) -> None:
+        est_id = (command.args or "").upper()
+        if not store.estimate(est_id):
+            await m.answer("Смета не найдена. Проверьте ссылку от клиники.")
+            return
+        store.set_client_chat(est_id, m.chat.id)
+        store.set_chat(m.chat.id, mode="client")
+        store.log(est_id, "клиент открыл бота")
+        await agent.send_prepay(est_id, m.chat.id)
+
+    @r.message(CommandStart())
+    async def start(m: Message) -> None:
+        await m.answer("Бот клиники для смет и доплат. Клиенту: откройте ссылку, которую прислала клиника. "
+                       "Персоналу: /staff.")
+
+    @r.message(Command("staff"))
+    async def staff(m: Message) -> None:
+        store.set_chat(m.chat.id, staff=1, mode="staff")
+        await staff_menu(m)
+
+    @r.message(Command("client"))
+    async def client_mode(m: Message) -> None:
+        store.set_chat(m.chat.id, mode="client")
+        await m.answer("Теперь этот чат пишет как клиент. Вернуться: /staff")
+
+    @r.message(Command("demo"))
+    async def demo(m: Message) -> None:
+        if not is_staff(m.chat.id):
+            return
+        seed(store, agent.prices)
+        await staff_menu(m)
+
+    @r.message(Command("est"))
+    async def est(m: Message, command: CommandObject) -> None:
+        est_id = (command.args or "").strip().upper()
+        if not store.estimate(est_id):
+            await m.answer("Нет такой сметы.")
+            return
+        store.set_chat(m.chat.id, current_est=est_id, mode="staff")
+        await m.answer(f"Текущая смета: <b>{est_id}</b>")
+
+    @r.message(Command("log"))
+    async def journal(m: Message) -> None:
+        if not is_staff(m.chat.id):
+            return
+        rows = []
+        for e in store.events(20):
+            tool = f" <code>{e['tool']}</code>" if e["tool"] else ""
+            rows.append(f"{e['ts'][11:19]} {e['estimate_id'] or ''} {html.escape(e['step'])}{tool}")
+        await m.answer("<b>Журнал агента</b> (время UTC)\n" + "\n".join(rows))
+
+    @r.message(Command("stats"))
+    async def stats(m: Message) -> None:
+        if not is_staff(m.chat.id):
+            return
+        s = store.stats()
+        await m.answer(
+            "<b>Итоги смены</b>\n"
+            f"Доплат получено: {rub_human(s['extra_paid_kop'])}\n"
+            f"Ссылок на доплату: {s['extra_sent']}\n"
+            f"Возвращено: {rub_human(s['refunds_kop'])} ({s['refunds']} возвр.)\n"
+            f"Вызовов MCP ЮKassa: {s['mcp_calls']}\n"
+            f"Нажатий людей: {s['human_clicks']}"
+        )
+
+    @r.callback_query(F.data.startswith("est:"))
+    async def pick_est(c: CallbackQuery) -> None:
+        est_id = c.data.split(":", 1)[1]
+        store.set_chat(c.message.chat.id, current_est=est_id, mode="staff")
+        await c.answer(f"Текущая смета {est_id}")
+        await c.message.answer(f"Текущая смета: <b>{est_id}</b>. Пишите изменения.")
+
+    @r.callback_query()
+    async def buttons(c: CallbackQuery) -> None:
+        parts = (c.data or "").split(":")
+        action, cid = parts[0], int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        chat_id = c.message.chat.id
+        ch = store.change(cid) if cid else None
+        if not ch:
+            await c.answer("Устарело")
+            return
+        est = store.estimate(ch["estimate_id"])
+        who = c.from_user.full_name if c.from_user else "администратор"
+        staff_actions = {"approve", "cancel", "refund", "defer_ok", "defer_no"}
+        if action in staff_actions and not is_staff(chat_id):
+            await c.answer("Только для персонала")
+            return
+        if action not in staff_actions and chat_id != est["client_chat_id"]:
+            await c.answer("Эта кнопка для клиента")
+            return
+        await c.answer()
+        if action != "ask":
+            try:
+                await c.message.edit_reply_markup(reply_markup=None)
+            except Exception:  # noqa: BLE001
+                pass
+        if action == "approve":
+            await agent.admin_approve(cid, who)
+        elif action == "cancel":
+            await agent.cancel(cid)
+        elif action == "refund":
+            await agent.admin_refund(cid)
+        elif action in ("defer_ok", "defer_no"):
+            await agent.doctor_defer(cid, parts[2], action == "defer_ok")
+        elif action == "agree":
+            await agent.client_agree(cid, chat_id)
+        elif action == "all":
+            await agent.client_all_now(cid, parts[2], chat_id)
+        elif action == "ask":
+            store.set_chat(chat_id, mode="client")
+            await c.message.answer("Напишите вопрос одним сообщением.")
+
+    @r.message(F.voice)
+    async def voice(m: Message) -> None:
+        await m.answer("Голос пока не подключён, пришлите изменения текстом.")
+
+    @r.message(F.text)
+    async def text(m: Message) -> None:
+        ch = store.chat(m.chat.id)
+        if ch and ch["mode"] == "staff" and is_staff(m.chat.id):
+            est_id = _find_estimate(store, m.text, ch["current_est"])
+            if not est_id:
+                await m.answer("По какой смете? Выберите в /staff или начните сообщение с номера, например SF-0042.")
+                return
+            store.set_chat(m.chat.id, current_est=est_id)
+            await agent.on_doctor_text(est_id, m.text)
+        else:
+            await agent.client_text(m.chat.id, m.text)
+
+    return r
+
+
+def _find_estimate(store: Store, text: str, current: str | None) -> str | None:
+    m = EST_RE.search(text)
+    if m and store.estimate(m.group(0).upper()):
+        return m.group(0).upper()
+    low = text.lower()
+    for e in store.estimates():
+        pet = (e["pet"] or "").lower()
+        if len(pet) >= 3 and re.search(rf"\b{re.escape(pet[:-1] if len(pet) > 3 else pet)}", low):
+            return e["id"]
+    return current

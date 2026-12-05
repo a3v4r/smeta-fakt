@@ -38,6 +38,7 @@ class ClinicConfig:
     admin_chat_ids: list[int] = field(default_factory=list)
     reminders_max: int = 2
     poll_seconds: int = 5
+    remind_seconds: int = 120      # через сколько напоминать о неоплаченной доплате
     receipt: ReceiptSettings = field(default_factory=ReceiptSettings)
 
 

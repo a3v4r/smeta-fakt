@@ -4,6 +4,7 @@ price_file: price.csv
 auto_limit_rub: 3000        # доплату до этой суммы агент отправляет клиенту без администратора
 reminders_max: 2
 poll_seconds: 5
+remind_seconds: 120       # на защите; в работе разумно 15-30 минут
 staff_chat_ids: []          # Telegram chat_id врачей
 admin_chat_ids: []          # Telegram chat_id администраторов
 receipt:
