@@ -54,7 +54,7 @@ def load_secrets() -> Secrets:
 
 
 def load_clinic(path: Path | None = None) -> ClinicConfig:
-    path = path or Path(os.getenv("CLINIC_CONFIG", ROOT / "config.yaml"))
+    path = Path(path or os.getenv("CLINIC_CONFIG") or ROOT / "clinics" / "vet" / "config.yaml")
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     receipt = ReceiptSettings(**raw.pop("receipt", {}))
     raw["price_file"] = (path.parent / raw["price_file"]).resolve()
