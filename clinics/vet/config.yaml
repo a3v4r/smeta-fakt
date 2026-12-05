@@ -1,0 +1,13 @@
+# Клиника «Лапа»: всё, что меняется при подключении нового бизнеса, лежит в этой папке.
+name: Ветклиника «Лапа»
+price_file: price.csv
+auto_limit_rub: 3000        # доплату до этой суммы агент отправляет клиенту без администратора
+reminders_max: 2
+poll_seconds: 5
+staff_chat_ids: []          # Telegram chat_id врачей
+admin_chat_ids: []          # Telegram chat_id администраторов
+receipt:
+  tax_system_code: 2        # УСН доходы
+  vat_code: 1               # без НДС
+  payment_subject: service
+  payment_mode: full_payment
