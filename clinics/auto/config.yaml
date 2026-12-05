@@ -1,0 +1,38 @@
+# Автосервис «Гайка»: второй бизнес на том же коде. Новый бизнес подключается этой папкой.
+# Запуск: CLINIC_CONFIG=clinics/auto/config.yaml python -m app.main
+name: Автосервис «Гайка»
+price_file: price.csv
+db_file: smeta-auto.db
+auto_limit_rub: 3000        # доплату до этой суммы агент отправляет клиенту без администратора
+reminders_max: 2
+poll_seconds: 5
+remind_seconds: 120
+staff_chat_ids: []          # Telegram chat_id мастеров
+admin_chat_ids: []          # Telegram chat_id администраторов
+receipt:
+  tax_system_code: 2        # УСН доходы
+  vat_code: 1               # без НДС
+  payment_subject: service
+  payment_mode: full_payment
+
+business_gen: автосервиса
+subject_title: Автомобиль
+staff: {nom: мастер, dat: мастеру, gen: мастера, icon: "🔧"}
+staff_example: "Колодки передние до металла, меняем. Стойка стабилизатора стучит, тоже меняем"
+code_example: A020 1
+speech_hint: "Мастер автосервиса диктует изменения сметы, например: колодки передние до металла, меняем; стойка стабилизатора стучит; масла ушло пять литров."
+parse_hints: |
+  - Замена детали это работа; саму запчасть код добавит сам, её не указывай.
+  - «масла ушло пять литров» это масло моторное, qty = 5.
+# работа → запчасти, которые к ней нужны (количество как у работы)
+bundles:
+  A020: [A021]
+  A022: [A023]
+  A030: [A031]
+  A032: [A033]
+  A040: ["A041*4"]
+  A050: [A051]
+  A060: ["A061*6"]
+  A024: [A025]
+demo:
+  - {id: AS-0101, client: Игорь, subject: Kia Rio, email: demo-igor@example.com, codes: [A001, A010, "A011*4", A012]}

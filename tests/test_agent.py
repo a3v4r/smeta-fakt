@@ -185,3 +185,30 @@ def test_voice_misrecognition_is_caught(env):
     assert codes == {"V032": 1, "V031": 1, "V042": 2}
     msg = notify.last("admin")[1]
     assert "V070 × 257?" in msg and "4 500 ₽" in msg
+
+
+def test_second_business_autoservice_without_code_changes(tmp_path):
+    """Автосервис подключён только папкой clinics/auto: прайс, конфиг, слова «мастер», запчасти к работам."""
+    from app.seed import seed
+
+    cfg = load_clinic(ROOT / "clinics" / "auto" / "config.yaml")
+    prices = PriceList.load(cfg.price_file)
+    store = Store(tmp_path / "auto.db")
+    mcp, notify = FakeMcp(), FakeNotify()
+    agent = Agent(cfg, prices, store, mcp, notify)
+    assert seed(store, prices, cfg.demo) == ["AS-0101"]
+    from app.pricing import total
+    assert total(store.estimate_lines("AS-0101")) == 7_250_00
+    store.set_client_chat("AS-0101", 333)
+    store.add_payment({"id": "pre-a", "status": "succeeded"}, "AS-0101", None, "prepay", 7_250_00)
+
+    text = "Колодки передние до металла, меняем. Стойка стабилизатора стучит, тоже меняем"
+    cid = run(agent.on_doctor_text("AS-0101", text))
+    msg = notify.last("admin")[1]
+    assert "8 200 ₽" in msg and "Не учёл" not in msg        # 1800 + 3900 + 900 + 1600: работы и запчасти
+    run(agent.admin_approve(cid))
+    run(agent.client_text(333, "а стойку можно в следующий раз?"))
+    assert "Можно отложить" in notify.last("staff")[1] and "🩺" not in notify.last("staff")[1]
+    run(agent.doctor_defer(cid, "A030", True))
+    assert "Мастер разрешил" in notify.last("client")[1]
+    assert {ln.code for ln in store.change_lines(cid)} == {"A020", "A021"}   # стойка ушла вместе с запчастью
