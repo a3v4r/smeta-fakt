@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.config import ClinicConfig
-from app.parse import Parsed, parse_codes, parse_rules
+from app.parse import SKIP_RE, Parsed, parse_codes, parse_rules
 from app.pay.mcp import McpError, YooKassaMcp
 from app.pricing import Line, PriceList, deferred_cost_estimate, refund_available, rub, rub_human, total
 from app.store import Store, now
@@ -75,8 +75,9 @@ class Agent:
         msg = f"<b>{est_id}, {est['pet']}</b>: изменения сметы\n{table}\n<b>{sign}: {rub_human(total(lines))}</b>"
         if unsure:
             msg += "\n\n" + self._unsure_text(unsure)
-        if parsed.notes:
-            msg += ("\n\nНе учёл как работы: " + ", ".join(f"«{html.escape(n)}»" for n in parsed.notes)
+        notes = [n for n in parsed.notes if not SKIP_RE.match(n.lower().strip(" .:"))]  # «По Ричу» не показываем
+        if notes:
+            msg += ("\n\nНе учёл как работы: " + ", ".join(f"«{html.escape(n)}»" for n in notes)
                     + ". Если это работа, пришлите код.")
 
         if parsed.kind == "decrease":
