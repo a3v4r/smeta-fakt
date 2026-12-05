@@ -41,9 +41,14 @@ async def main() -> None:
     agent = Agent(cfg, prices, store, mcp, TgNotifier(bot, store, cfg), brain)
 
     dp = Dispatcher()
-    dp.include_router(build_router(agent, store))
+    speech = None
+    if os.getenv("WHISPER_MODEL", "small") != "off":
+        from app.speech import Transcriber
+        speech = Transcriber(prices)
+        await speech.warm_up()  # модель грузится ~20 с, лучше до первого голосового
+    dp.include_router(build_router(agent, store, speech))
     watcher = asyncio.create_task(agent.watch_forever())
-    print(f"{cfg.name}: {len(prices.items)} позиций в прайсе, порог {cfg.auto_limit_rub} ₽, ИИ: {brain.model if brain else 'нет, правила'}. Журнал агента:", flush=True)
+    print(f"{cfg.name}: {len(prices.items)} позиций в прайсе, порог {cfg.auto_limit_rub} ₽, ИИ: {brain.model if brain else 'нет, правила'}, голос: {speech.model_name if speech else 'нет'}. Журнал агента:", flush=True)
     try:
         await dp.start_polling(bot)
     finally:

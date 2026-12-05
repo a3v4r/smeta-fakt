@@ -8,6 +8,8 @@ from __future__ import annotations
 import html
 import logging
 import re
+import tempfile
+from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -68,7 +70,7 @@ class TgNotifier:
         await self._send(chat_id, prefix + text, buttons)
 
 
-def build_router(agent: Agent, store: Store) -> Router:
+def build_router(agent: Agent, store: Store, speech=None) -> Router:
     r = Router()
 
     def is_staff(chat_id: int) -> bool:
@@ -213,22 +215,44 @@ def build_router(agent: Agent, store: Store) -> Router:
             store.set_chat(chat_id, mode="client")
             await c.message.answer("Напишите вопрос одним сообщением.")
 
-    @r.message(F.voice)
+    @r.message(F.voice | F.audio)
     async def voice(m: Message) -> None:
-        await m.answer("Голос пока не подключён, пришлите изменения текстом.")
+        if not speech:
+            await m.answer("Голос не подключён, пришлите текстом.")
+            return
+        note = await m.answer("🎙 Распознаю голосовое…")
+        media = m.voice or m.audio
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "voice.ogg"
+            await m.bot.download(media, destination=path)
+            try:
+                said = await speech.transcribe(path)
+            except Exception as e:  # noqa: BLE001
+                log.warning("whisper: %s", e)
+                said = ""
+        if not said:
+            await note.edit_text("Не разобрал голосовое, пришлите текстом.")
+            return
+        await note.edit_text(f"🎙 Распознано: <i>{html.escape(said)}</i>")
+        await handle_text(m.chat.id, said, voice=True)
 
     @r.message(F.text)
     async def text(m: Message) -> None:
-        ch = store.chat(m.chat.id)
-        if ch and ch["mode"] == "staff" and is_staff(m.chat.id):
-            est_id = _find_estimate(store, m.text, ch["current_est"])
+        await handle_text(m.chat.id, m.text)
+
+    async def handle_text(chat_id: int, text: str, voice: bool = False) -> None:
+        ch = store.chat(chat_id)
+        if ch and ch["mode"] == "staff" and is_staff(chat_id):
+            est_id = _find_estimate(store, text, ch["current_est"])
             if not est_id:
-                await m.answer("По какой смете? Выберите в /staff или начните сообщение с номера, например SF-0042.")
+                await agent.notify._send(chat_id, "По какой смете? Выберите в /staff или начните с номера, например SF-0042.", None)
                 return
-            store.set_chat(m.chat.id, current_est=est_id)
-            await agent.on_doctor_text(est_id, m.text)
+            store.set_chat(chat_id, current_est=est_id)
+            if voice:
+                store.log(est_id, "голосовое врача распознано (Whisper)", detail=text)
+            await agent.on_doctor_text(est_id, text)
         else:
-            await agent.client_text(m.chat.id, m.text)
+            await agent.client_text(chat_id, text)
 
     return r
 
