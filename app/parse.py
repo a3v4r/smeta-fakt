@@ -10,15 +10,23 @@ from dataclasses import dataclass, field
 
 from app.pricing import PriceList
 
-NUM_WORDS = {
-    "один": 1, "одна": 1, "одно": 1, "одного": 1, "два": 2, "две": 2, "двух": 2, "три": 3, "трёх": 3, "трех": 3,
-    "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9, "десять": 10,
-    "четырнадцать": 14, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
-    "пару": 2, "пара": 2,
+UNITS = {
+    "один": 1, "одна": 1, "одно": 1, "одного": 1, "одну": 1, "два": 2, "две": 2, "двух": 2, "три": 3, "трёх": 3,
+    "трех": 3, "четыре": 4, "четырёх": 4, "четырех": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9,
 }
+TEENS = {
+    "десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15,
+    "шестнадцать": 16, "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19,
+}
+TENS = {"двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60}
+COLLECTIVE = {"двое": 2, "трое": 3, "четверо": 4, "пятеро": 5, "оба": 2, "обе": 2, "обеих": 2, "пару": 2, "пара": 2}
+NUM_WORDS = {**UNITS, **TEENS, **TENS, **COLLECTIVE}
 SKIP_RE = re.compile(r"^(по \w+|на ?дом|ещё|еще|также|и|(?:тоже )?(?:меняем|делаем|ставим|заменить))$")  # «По Ричу», «меняем»
-MINUTE_WORDS = {"полчаса": 30, "час": 60, "полтора часа": 90, "четверть часа": 15}
-NEGATIVE = re.compile(r"\b(не делали|не делаем|не нужн\w*|не понадоб\w*|отмен\w*|убира\w*|убрать|минус|без)\b")
+MINUTE_WORDS = {"полтора часа": 90, "четверть часа": 15, "полчаса": 30, "час": 60}   # длинные раньше коротких
+NEGATIVE = re.compile(
+    r"\bне\s+(?:делал\w*|делаем|нуж\w*|надо|понадоб\w*|стал\w*|будем|трога\w*|меня\w*|продлева\w*|ставим|ставил\w*)"
+    r"|\b(?:отмен\w*|убира\w*|убрать|убрали|минус|отказал\w*)")
+POSITIVE = re.compile(r"\b(?:добав\w*|бер[её]м|сделали|делаем|меняем|поменяли|ставим|поставили|назнач\w*|продл\w*|будет|нужн[оаы]?)\b")
 CODE_RE = re.compile(r"\b([VA]\d{3})\s*[x×*]?\s*(\d+)?", re.I)
 
 
@@ -53,10 +61,39 @@ def detect_kind(text: str) -> str:
     return "decrease" if NEGATIVE.search(text.lower()) else "increase"
 
 
+def phrase_kind(phrase: str, prev: str) -> str:
+    """Знак одной фразы. Без явных слов фраза наследует знак прошлой: «ЭКГ не делали, биохимию тоже»."""
+    low = phrase.lower()
+    if NEGATIVE.search(low):
+        return "decrease"
+    if POSITIVE.search(low):
+        return "increase"
+    return prev
+
+
+def overall_kind(kinds: list[str]) -> str:
+    """mixed: в одном сообщении и добавление, и отмена. Такое агент сам не считает, а спрашивает человека."""
+    k = set(kinds)
+    return "mixed" if len(k) > 1 else (k.pop() if k else "increase")
+
+
+def words_to_digits(text: str) -> str:
+    """«двадцать восемь таблеток» → «28 таблеток», «сорок пять минут» → «45 минут», «двое суток» → «2 суток»."""
+    out: list[str] = []
+    for tok in re.split(r"(\s+)", text):
+        w = tok.lower().strip(",.:;")
+        if w in UNITS and out and len(out) >= 2 and out[-2].isdigit() and int(out[-2]) % 10 == 0 and int(out[-2]) >= 20:
+            out[-2] = str(int(out[-2]) + UNITS[w])
+            out.pop()   # пробел между десятками и единицами
+            continue
+        out.append(str(NUM_WORDS[w]) if w in NUM_WORDS else tok)
+    return "".join(out)
+
+
 def extract_minutes(phrase: str) -> int | None:
-    p = phrase.lower()
+    p = words_to_digits(phrase.lower())
     for w, m in MINUTE_WORDS.items():
-        if w in p:
+        if re.search(rf"\b{w}", p):
             return m
     m = re.search(r"(\d+)\s*мин", p) or re.search(r"мин\w*\s+на\s+(\d+)", p)
     if m:
@@ -68,7 +105,7 @@ def extract_minutes(phrase: str) -> int | None:
 
 
 def extract_qty(phrase: str) -> int:
-    p = phrase.lower()
+    p = words_to_digits(phrase.lower())
     m = re.search(r"\b(\d+)\s*(шт|таб|зуб|флак|инъек|укол|сут|раз|л\b|литр)", p) or re.search(r"\b(\d+)\b", p)
     if m:
         return max(1, int(m.group(1)))
@@ -83,17 +120,21 @@ def parse_codes(text: str, prices: PriceList) -> Parsed | None:
     found = CODE_RE.findall(text)
     if not found:
         return None
-    items = []
-    for code, qty in found:
-        code = code.upper()
-        if code in prices.items:
-            items.append(ParsedItem(phrase=code, code=code, qty=int(qty or 1), confidence=1.0))
-    return Parsed(kind=detect_kind(text), items=items) if items else None
+    items, kinds, prev = [], [], "increase"
+    for seg in re.split(r"[,;\n]", text):
+        prev = phrase_kind(seg, prev)
+        for code, qty in CODE_RE.findall(seg):
+            code = code.upper()
+            if code in prices.items:
+                items.append(ParsedItem(phrase=code, code=code, qty=int(qty or 1), confidence=1.0))
+                kinds.append(prev)
+    return Parsed(kind=overall_kind(kinds), items=items) if items else None
 
 
 EXTEND_RE = re.compile(r"дольше|ещ[её]|продл|дополнит")
 TOOTH_MOD_RE = re.compile(r"^(?:из них\s+|там\s+|он\s+|она\s+)?(?:(\w+)\s+)?(сложн|прост)\w*$")
 TOOTH_NAME_RE = re.compile(r"премоляр|моляр|резц|резец|клык")
+NAMED_QTY_RE = re.compile(r"\b(\d+)\s+(?:премоляр|моляр|резц|резец|клык)")
 TOOTH_CODES = {"сложн": "V032", "прост": "V031"}
 
 
@@ -112,6 +153,8 @@ def _pick(phrase: str, prices: PriceList) -> tuple[str | None, float, list[str]]
     low = phrase.lower()
     if "наркоз" in low and EXTEND_RE.search(low) and "V042" in prices.items:
         code, conf = "V042", 0.8
+    elif "задн" in low and "передн" in prices.get(code).name.lower():
+        conf = min(conf, 0.45)   # «задние колодки», а в прайсе только передние: спросим
     return code, conf, cands
 
 
@@ -122,7 +165,10 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
         return direct
     items: list[ParsedItem] = []
     notes: list[str] = []
+    kinds: dict[int, str] = {}   # id(позиции) → знак её фразы
+    kind = "increase"
     for phrase in split_phrases(text):
+        kind = phrase_kind(phrase, kind)
         mod = TOOTH_MOD_RE.match(phrase.lower())
         prev = items[-1] if items else None
         if mod and prev and prev.code in ("V031", "V032"):
@@ -155,14 +201,18 @@ def parse_rules(text: str, prices: PriceList) -> Parsed:
             notes.append(phrase)
             continue
         if code in ("V031", "V032") and TOOTH_NAME_RE.search(phrase.lower()):
-            qty = 1  # назван конкретный зуб: «два зуба под удаление: премоляр…» дальше перечисляет по одному
+            # назван конкретный зуб: «два зуба под удаление: премоляр…» дальше перечисляет по одному;
+            # число прямо перед названием («два моляра») тоже количество
+            m = NAMED_QTY_RE.search(words_to_digits(phrase.lower()))
+            qty = int(m.group(1)) if m else 1
         if code and prices.get(code).minutes_per_unit and minutes:
             qty = prices.qty_from_minutes(code, minutes)
         items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=conf, minutes=minutes, candidates=cands))
+        kinds[id(items[-1])] = kind
     named = [i for i in items if i.code in TOOTH_CODES.values() and TOOTH_NAME_RE.search(i.phrase.lower())]
     if named:
         generic = [i for i in items if i.code in TOOTH_CODES.values() and i not in named
                    and not TOOTH_NAME_RE.search(i.phrase.lower()) and "зуб" in i.phrase.lower()]
         items = [i for i in items if i not in generic]
         notes += [i.phrase for i in generic]
-    return Parsed(kind=detect_kind(text), items=items, notes=notes)
+    return Parsed(kind=overall_kind([kinds.get(id(i), kind) for i in items]), items=items, notes=notes)

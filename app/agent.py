@@ -21,6 +21,7 @@ from app.store import Store, now
 log = logging.getLogger(__name__)
 
 Buttons = list[list[tuple[str, str]]]   # ряды кнопок: (текст, callback_data)
+PAYABLE = ("sent", "disputed", "split_offered")   # статусы, в которых клиент может согласиться и оплатить
 
 
 class Notifier(Protocol):
@@ -72,11 +73,22 @@ class Agent:
                 i.confidence = 0.0
                 i.candidates = [f"{i.code} × {i.qty}?"]
 
+        if parsed.kind == "mixed":
+            # и добавление, и отмена в одном сообщении: знак каждой позиции сам не угадываю
+            self.store.log(est_id, f"в сообщении и добавление, и отмена: спрашиваю {self.w.gen}")
+            await self.notify.staff(f"{est_id}: в сообщении есть и новые работы, и отменённые. Пришлите двумя "
+                                    "сообщениями: отдельно что добавили и отдельно что не делали.")
+            return None
         self._add_bundles(parsed)
         sure = [i for i in parsed.items if i.code and i.confidence >= 0.6]
         unsure = parsed.unsure
         lines = [self.prices.line(i.code, i.qty) for i in sure]
         phrases = [i.phrase for i in sure]
+        if parsed.kind == "decrease" and lines:
+            lines, phrases, gone = self._clamp_to_estimate(est_id, lines, phrases)
+            if gone:
+                unsure = [*unsure, *(ParsedItem(phrase=f"{g}: нет в смете или уже вернули", code=None, qty=0,
+                                                confidence=0.0) for g in gone)]
         if not lines:
             await self.notify.staff(self._unsure_text(unsure) or f"Не нашёл позиций в прайсе. Пришлите коды, например: {self.cfg.code_example}")
             return None
@@ -119,9 +131,37 @@ class Agent:
                 code, n = code_qty(part)
                 if code in have or code not in self.prices.items:
                     continue
-                parsed.items.append(ParsedItem(phrase=f"{i.phrase}: запчасть", code=code, qty=i.qty * n,
+                if n > 1 and self.prices.get(i.code).unit == "работа":
+                    # «три свечи меняем», «антифриза два литра»: число относится к запчасти, работа одна
+                    qty, i.qty = (i.qty if i.qty > 1 else n), 1
+                else:
+                    qty = i.qty * n
+                parsed.items.append(ParsedItem(phrase=f"{i.phrase}: запчасть", code=code, qty=qty,
                                                confidence=i.confidence))
                 have.add(code)
+
+    def _clamp_to_estimate(self, est_id: str, lines: list[Line], phrases: list[str]):
+        """Вернуть можно только то, что есть в смете или в оплаченных доплатах, минус прошлые уменьшения."""
+        left: dict[str, int] = {}
+        for ln in self.store.estimate_lines(est_id):
+            left[ln.code] = left.get(ln.code, 0) + ln.qty
+        for ch in self.store.changes(est_id):
+            if ch["kind"] == "increase" and ch["status"] == "paid":
+                for ln in self.store.change_lines(ch["id"]):
+                    left[ln.code] = left.get(ln.code, 0) + ln.qty
+            elif ch["kind"] == "decrease" and ch["status"] not in ("cancelled", "priced"):
+                for ln in self.store.change_lines(ch["id"]):
+                    left[ln.code] = left.get(ln.code, 0) - ln.qty
+        out, out_ph, gone = [], [], []
+        for ln, ph in zip(lines, phrases):
+            n = min(ln.qty, left.get(ln.code, 0))
+            if n <= 0:
+                gone.append(f"{ln.code} {ln.name}")
+                continue
+            left[ln.code] -= n
+            out.append(self.prices.line(ln.code, n))
+            out_ph.append(ph)
+        return out, out_ph, gone
 
     async def _parse(self, est_id: str, text: str) -> tuple[Parsed, str]:
         """Два независимых разбора: правила и GigaChat. Расходятся: берём тот, где все позиции найдены уверенно."""
@@ -129,7 +169,7 @@ class Agent:
         if direct:
             return direct, "коды"
         rules = parse_rules(text, self.prices)
-        if not self.brain:
+        if not self.brain or rules.kind == "mixed":
             return rules, "правила"
         try:
             llm = await self.brain.parse_doctor(text, self.prices)
@@ -138,11 +178,30 @@ class Agent:
             llm = None
         if not llm:
             return rules, "правила (GigaChat не ответил)"
-        sig = lambda p: sorted((i.code, i.qty) for i in p.items if i.code)  # noqa: E731
+        sig = lambda p: (p.kind, sorted((i.code, i.qty) for i in p.items if i.code))  # noqa: E731
         if sig(llm) == sig(rules) or not rules.items:
             return llm, "GigaChat, правила согласны"
         self.store.log(est_id, "разборы GigaChat и правил разошлись",
                        detail={"GigaChat": sig(llm), "правила": sig(rules)})
+        if llm.kind != rules.kind:
+            # один разбор слышит доплату, другой возврат: решает человек
+            for i in rules.items:
+                i.confidence, i.candidates = 0.0, [f"{i.code} ({'возврат' if rules.kind == 'decrease' else 'доплата'})"]
+            return rules, f"разошлись в знаке, вопрос {self.w.dat}"
+        codes = lambda p: sorted({i.code for i in p.items if i.code})  # noqa: E731
+        if codes(llm) == codes(rules) and not llm.unsure and not rules.unsure:
+            # позиции те же, количества разные: такие позиции спрашиваем, остальные берём
+            lq = {}
+            for i in llm.items:
+                lq[i.code] = lq.get(i.code, 0) + i.qty
+            rq = {}
+            for i in rules.items:
+                rq[i.code] = rq.get(i.code, 0) + i.qty
+            for i in rules.items:
+                if lq.get(i.code) != rq.get(i.code):
+                    i.confidence = 0.0
+                    i.candidates = [f"{i.code} × {lq[i.code]}", f"{i.code} × {rq[i.code]}"]
+            return rules, f"разошлись в количестве, вопрос {self.w.dat}"
         if not llm.unsure and rules.unsure:
             return llm, "GigaChat (правила не уверены)"
         if not rules.unsure:
@@ -151,17 +210,34 @@ class Agent:
 
     async def admin_approve(self, cid: int, who: str = "администратор") -> None:
         ch = self.store.change(cid)
-        if ch["status"] != "needs_admin":
-            return  # повторное нажатие
-        self.store.update_change(cid, approved_kop=ch["total_kop"], approved_by=who)
+        if ch["status"] != "needs_admin" or ch["kind"] != "increase":
+            return  # повторное нажатие или кнопка устарела
+        # статус меняем сразу, до ожидания модели: второе нажатие не отправит объяснение ещё раз
+        self.store.update_change(cid, status="approved", approved_kop=ch["total_kop"], approved_by=who)
         self.store.log(ch["estimate_id"], "человек: администратор подтвердил доплату", detail=rub_human(ch["total_kop"]))
         await self.send_to_client(cid)
 
     async def cancel(self, cid: int) -> None:
         ch = self.store.change(cid)
+        est = self.store.estimate(ch["estimate_id"])
+        st = ch["status"]
+        if st == "cancelled":
+            return
+        if st in ("paid", "refunding", "refunded"):
+            what = {"paid": "клиент уже оплатил", "refunding": "возврат уже идёт", "refunded": "возврат уже проведён"}[st]
+            hint = (f" Если работы не будет, напишите, что её не делали: предложу возврат." if st == "paid" else "")
+            await self.notify.staff(f"{est['id']}: отменить нельзя, {what}.{hint}")
+            return
         self.store.update_change(cid, status="cancelled")
-        self.store.log(ch["estimate_id"], "человек: изменение отменено")
-        await self.notify.staff(f"Изменение по {ch['estimate_id']} отменено.")
+        for p in self.store.payments(est["id"]):
+            if p["change_id"] == cid and p["status"] == "pending" and not p["replaced"]:
+                self.store.update_payment(p["id"], replaced=1)
+                self.store.log(est["id"], "ссылка отменённого изменения помечена «заменена»", detail=p["id"])
+        self.store.log(est["id"], "человек: изменение отменено")
+        await self.notify.staff(f"Изменение по {est['id']} отменено.")
+        if ch["kind"] == "increase" and st in ("sent", "disputed", "split_offered", "paying") and est["client_chat_id"]:
+            await self.notify.client(est["client_chat_id"],
+                                     f"{est['pet']}: клиника отменила доплату {rub_human(ch['total_kop'])}, оплачивать не нужно.")
 
     # 2. Объяснение клиенту и согласие
 
@@ -170,9 +246,15 @@ class Agent:
         est = self.store.estimate(ch["estimate_id"])
         lines = self.store.change_lines(cid)
         if not est["client_chat_id"]:
-            await self.notify.staff(f"Клиент по {est['id']} ещё не подключил бота: ссылка /start {est['id']}")
+            # отправим, как только клиент откроет бота по ссылке (resume_client)
+            self.store.update_change(cid, status="waiting_client")
+            await self.notify.staff(f"Клиент по {est['id']} ещё не подключил бота: ссылка /start {est['id']}. "
+                                    "Отправлю изменения, как только он откроет ссылку.")
             return
+        self.store.update_change(cid, status="sending")
         text = await self._explain(est["pet"], lines, "increase", ch["source_text"] or "")
+        if self.store.change(cid)["status"] != "sending":
+            return  # пока писали объяснение, изменение отменили
         self.store.update_change(cid, status="sent")
         self.store.log(est["id"], "объяснение отправлено клиенту")
         await self.notify.client(est["client_chat_id"], text, [
@@ -180,11 +262,19 @@ class Agent:
             [("Задать вопрос", f"ask:{cid}")],
         ])
 
+    async def resume_client(self, est_id: str) -> None:
+        """Клиент открыл бота: отправить изменения, которые ждали его подключения."""
+        for ch in self.store.changes(est_id):
+            if ch["status"] == "waiting_client":
+                await self.send_to_client(ch["id"])
+
     async def client_agree(self, cid: int, chat_id: int) -> None:
         ch = self.store.change(cid)
         est_id = ch["estimate_id"]
-        if ch["status"] in ("paying", "paid"):
-            return
+        if ch["status"] not in PAYABLE:
+            if ch["status"] == "cancelled":
+                await self.notify.client(chat_id, "Это изменение клиника отменила, оплачивать не нужно.")
+            return  # уже оплачивается, оплачено или ждёт администратора
         lines = self.store.change_lines(cid)
         amount = total(lines)
         approved = ch["approved_kop"]
@@ -209,18 +299,22 @@ class Agent:
             if prepay and prepay["payment_method_id"]:
                 p = await self.mcp.create_payment(rub(amount), desc, receipt=receipt,
                                                   payment_method_id=prepay["payment_method_id"])
-                self.store.log(est_id, "автоплатёж с сохранённой карты", "create_payment", {"id": p["id"], "status": p["status"]})
+                self.store.log(est_id, "автоплатёж с сохранённой карты", "create_payment", {"id": p["id"], "status": p["status"], "сумма": rub(amount)})
                 self.store.add_payment(p, est_id, cid, "extra", amount)
                 await self.notify.client(chat_id, f"Списываем {rub_human(amount)} с карты, сохранённой при предоплате. Пришлём подтверждение.")
             else:
                 p = await self.mcp.create_payment(rub(amount), desc, receipt=receipt)
-                self.store.log(est_id, "ссылка на доплату", "create_payment", {"id": p["id"], "status": p["status"]})
+                self.store.log(est_id, "ссылка на доплату", "create_payment", {"id": p["id"], "status": p["status"], "сумма": rub(amount)})
                 self.store.add_payment(p, est_id, cid, "extra", amount)
                 await self.notify.client(chat_id, f"Ссылка на оплату {rub_human(amount)}:\n{p['confirmation_url']}",
                                          [[("Оплатить", "url:" + p["confirmation_url"])]])
         except McpError as e:
+            # ссылки нет: возвращаем изменение в прежний статус, чтобы кнопка «Согласен» сработала снова
+            self.store.update_change(cid, status=ch["status"])
             self.store.log(est_id, "ошибка ЮKassa", "create_payment", str(e))
-            await self.notify.staff(f"Не удалось создать платёж по {est_id}: {e}")
+            await self.notify.staff(f"Не удалось создать платёж по {est_id}: {html.escape(str(e))}")
+            await self.notify.client(chat_id, "Не получилось создать ссылку на оплату. Нажмите ещё раз через минуту.",
+                                     [[(f"Согласен, {rub_human(amount)}", f"agree:{cid}")]])
 
     # 3. Спор и разбивка
 
@@ -229,8 +323,10 @@ class Agent:
         if not est:
             await self.notify.client(chat_id, "Не нашёл вашу смету. Откройте ссылку, которую прислала клиника.")
             return
-        ch = self.store.last_change(est["id"])
-        if not ch or ch["status"] not in ("sent", "disputed", "split_offered"):
+        if len(text) > 3000:   # пересылаем персоналу целиком в одно сообщение Telegram
+            text = text[:3000] + "…"
+        ch = self.store.open_change(est["id"], PAYABLE)
+        if not ch:
             await self.notify.client(chat_id, f"Передал ваше сообщение {self.w.dat}.")
             await self.notify.staff(f"{est['id']}, сообщение клиента: {html.escape(text)}")
             return
@@ -267,12 +363,15 @@ class Agent:
             if self.brain:
                 try:
                     answer = await self.brain.answer_question(text, est["pet"], lines)
-                    if answer and not numbers_ok(answer, lines):
+                    # цены в ответе пишет только код: любые числа от модели отбрасываем
+                    if answer and (not numbers_ok(answer, lines) or re.search(r"\d{3,}|тыс", answer)):
                         log.warning("LLM answer rejected by number check")
                         answer = None
                     answer = html.escape(answer) if answer else None
                 except Exception as e:  # noqa: BLE001
                     log.warning("LLM answer failed: %s", e)
+            if not answer and re.search(r"сколько|стоит|цен|дорог", text.lower()):
+                answer = "Цены по прайсу клиники:\n" + self._rows(lines) + f"\n\nОстальное уточню у {self.w.gen}."
             answer = answer or f"Передал вопрос {self.w.dat}, он ответит в этом чате."
             await self.notify.client(chat_id, answer, [[(f"Согласен, {rub_human(total(lines))}", f"agree:{ch['id']}")]])
             await self.notify.staff(f"{est['id']}, вопрос клиента: {html.escape(text)}")
@@ -281,18 +380,25 @@ class Agent:
         ch = self.store.change(cid)
         est = self.store.estimate(ch["estimate_id"])
         it = self.prices.get(code)
+        if ch["status"] not in ("disputed", "split_offered"):
+            # клиент уже согласился, оплатил или изменение отменили: кнопка устарела
+            self.store.log(est["id"], f"кнопка «отложить {code}» устарела", detail=ch["status"])
+            await self.notify.staff(f"{est['id']}: уже неактуально, клиент согласился, оплатил или изменение отменено.")
+            return
         self.store.log(est["id"], f"человек: {self.w.nom} {'разрешил' if allowed else 'не разрешил'} отложить {code}")
         full = self.store.change_lines(cid, include_deferred=True)
         if not allowed:
             await self.notify.client(est["client_chat_id"],
                                      f"{self.w.nom.capitalize()} считает, что «{lc(it.name)}» откладывать нельзя: это нужно сделать сейчас.",
-                                     [[(f"Согласен, {rub_human(total(full))}", f"agree:{cid}")], [("Задать вопрос", f"ask:{cid}")]])
+                                     [[(f"Согласен, {rub_human(total(self.store.change_lines(cid)))}", f"agree:{cid}")],
+                                      [("Задать вопрос", f"ask:{cid}")]])
             return
-        self.store.set_deferred(cid, code, True)
-        for part in self.cfg.bundles.get(code, []):  # запчасти откладываются вместе с работой
-            if any(ln.code == code_qty(part)[0] for ln in self.store.change_lines(cid)):
-                self.store.set_deferred(cid, code_qty(part)[0], True)
+        moved = {code} | {code_qty(p)[0] for p in self.cfg.bundles.get(code, [])}   # запчасти откладываются с работой
+        for c in moved:
+            if any(ln.code == c for ln in self.store.change_lines(cid)):
+                self.store.set_deferred(cid, c, True)
         now_lines = self.store.change_lines(cid)
+        this_now = total([ln for ln in self.store.deferred_lines(cid) if ln.code in moved])
         later = deferred_cost_estimate(self.prices, self.store.deferred_lines(cid), self.cfg.defer_extra_codes)
         self.store.update_change(cid, status="split_offered")
         self.store.log(est["id"], "предложена разбивка", detail={"всё": rub_human(total(full)), "сейчас": rub_human(total(now_lines)), "потом": rub_human(later)})
@@ -300,7 +406,7 @@ class Agent:
             f"{self.w.nom.capitalize()} разрешил отложить «{lc(it.name)}». Два варианта:\n"
             f"1. Всё сейчас: {rub_human(total(full))}.\n"
             f"2. Сейчас без этой позиции: {rub_human(total(now_lines))}. "
-            + (f"{self.cfg.defer_note}, это от {rub_human(later)} вместо {rub_human(it.price_kop)} сейчас.\n"
+            + (f"{self.cfg.defer_note}, это от {rub_human(later)} вместо {rub_human(this_now)} сейчас.\n"
                if self.cfg.defer_extra_codes else f"Позже это можно сделать отдельно, примерно {rub_human(later)}.\n")
             +
             "Как вам удобнее?"
@@ -311,7 +417,11 @@ class Agent:
         ])
 
     async def client_all_now(self, cid: int, code: str, chat_id: int) -> None:
-        self.store.set_deferred(cid, code, False)
+        if self.store.change(cid)["status"] not in PAYABLE:
+            await self.client_agree(cid, chat_id)   # он сам ответит, почему оплатить нельзя
+            return
+        for ln in self.store.deferred_lines(cid):   # «всё сейчас»: возвращаем все отложенные позиции и запчасти
+            self.store.set_deferred(cid, ln.code, False)
         await self.client_agree(cid, chat_id)
 
     # 4. Смета уменьшилась: возврат
@@ -321,12 +431,20 @@ class Agent:
         est_id = ch["estimate_id"]
         prepay = self.store.prepay(est_id)
         if not prepay:
+            self.store.update_change(cid, status="cancelled")
             await self.notify.admin(msg + "\n\nОплаченной предоплаты не нашёл, вернуть нечего.")
             return
-        refunds = await self.mcp.get_refunds(prepay["id"])
-        done = [int(round(float(r["amount"]["value"]) * 100)) for r in refunds if r.get("status") != "canceled"]
-        avail = refund_available(prepay["amount_kop"], done)
-        self.store.log(est_id, "проверил прошлые возвраты", "get_refunds", {"было": len(done), "доступно": rub_human(avail)})
+        avail = await self._refund_left(est_id, prepay)
+        if avail is None:
+            self.store.update_change(cid, status="cancelled")
+            await self.notify.admin(msg + "\n\nНе смог проверить прошлые возвраты в ЮKassa. "
+                                    f"Пришлите изменения ещё раз через минуту.")
+            return
+        if avail <= 0:
+            self.store.update_change(cid, status="cancelled")
+            self.store.log(est_id, "возвращать нечего: предоплата уже возвращена")
+            await self.notify.admin(msg + f"\n\nПредоплата {rub_human(prepay['amount_kop'])} уже возвращена полностью, вернуть нечего.")
+            return
         amount = min(ch["total_kop"], avail)
         self.store.update_change(cid, status="needs_admin", approved_kop=amount)
         await self.notify.admin(
@@ -334,16 +452,41 @@ class Agent:
             [[(f"Вернуть {rub_human(amount)}", f"refund:{cid}"), ("Не возвращать", f"cancel:{cid}")]],
         )
 
+    async def _refund_left(self, est_id: str, prepay) -> int | None:
+        """Сколько ещё можно вернуть из предоплаты: по данным ЮKassa (get_refunds). None, если ЮKassa не ответила."""
+        try:
+            refunds = await self.mcp.get_refunds(prepay["id"])
+        except Exception as e:  # noqa: BLE001
+            self.store.log(est_id, "ошибка ЮKassa", "get_refunds", str(e))
+            return None
+        done = [int(round(float(r["amount"]["value"]) * 100)) for r in refunds if r.get("status") != "canceled"]
+        avail = refund_available(prepay["amount_kop"], done)
+        self.store.log(est_id, "проверил прошлые возвраты", "get_refunds", {"было": len(done), "доступно": rub_human(avail)})
+        return avail
+
     async def admin_refund(self, cid: int) -> None:
         ch = self.store.change(cid)
-        if ch["status"] != "needs_admin":
-            return  # повторное нажатие
+        if ch["status"] != "needs_admin" or ch["kind"] != "decrease":
+            return  # повторное нажатие или кнопка устарела
         self.store.update_change(cid, status="refunding")
         est_id = ch["estimate_id"]
         est = self.store.estimate(est_id)
         prepay = self.store.prepay(est_id)
         lines = self.store.change_lines(cid)
-        amount = ch["approved_kop"] or total(lines)
+        amount = ch["approved_kop"] if ch["approved_kop"] is not None else total(lines)
+        # пока кнопка ждала, могли пройти другие возвраты: сверяемся с ЮKassa ещё раз
+        avail = await self._refund_left(est_id, prepay) if prepay else 0
+        if avail is None:
+            self.store.update_change(cid, status="needs_admin")
+            await self.notify.admin(f"Возврат по {est_id}: ЮKassa не ответила, попробуйте ещё раз.",
+                                    [[(f"Вернуть {rub_human(amount)}", f"refund:{cid}"), ("Не возвращать", f"cancel:{cid}")]])
+            return
+        amount = min(amount, avail)
+        if amount <= 0:
+            self.store.update_change(cid, status="cancelled")
+            await self.notify.admin(f"{est_id}: предоплата уже возвращена полностью, вернуть нечего.")
+            return
+        self.store.update_change(cid, approved_kop=amount)
         self.store.log(est_id, "человек: администратор подтвердил возврат", detail=rub_human(amount))
         if amount == total(lines):
             receipt = self._receipt(est["client_email"], lines)
@@ -353,11 +496,13 @@ class Agent:
             r = await self.mcp.create_refund(prepay["id"], rub(amount), f"{est_id}: работы не понадобились", receipt=receipt)
         except McpError as e:
             self.store.log(est_id, "ошибка возврата", "create_refund", str(e))
-            await self.notify.admin(f"Возврат по {est_id} не прошёл: {e}")
+            self.store.update_change(cid, status="needs_admin")   # кнопка снова работает
+            await self.notify.admin(f"Возврат по {est_id} не прошёл: {html.escape(str(e))}",
+                                    [[(f"Повторить, {rub_human(amount)}", f"refund:{cid}"), ("Не возвращать", f"cancel:{cid}")]])
             return
         self.store.add_refund(r, est_id, cid, amount)
         self.store.update_change(cid, status="refunding")
-        self.store.log(est_id, "возврат создан", "create_refund", {"id": r["id"], "status": r["status"]})
+        self.store.log(est_id, "возврат создан", "create_refund", {"id": r["id"], "status": r["status"], "сумма": rub(amount)})
         if r.get("status") == "succeeded":
             await self._refund_done(r["id"])
         else:
@@ -385,7 +530,7 @@ class Agent:
                 await self.notify.client(chat_id, head + "\n\nНе удалось создать ссылку, администратор свяжется с вами.")
                 return
             self.store.add_payment(p, est_id, None, "prepay", total(lines))
-            self.store.log(est_id, "ссылка на предоплату", "create_payment", {"id": p["id"], "status": p["status"]})
+            self.store.log(est_id, "ссылка на предоплату", "create_payment", {"id": p["id"], "status": p["status"], "сумма": rub(total(lines))})
             url = p["confirmation_url"]
         await self.notify.client(chat_id, head + "\n\nОплатите предоплату по ссылке:", [[("Оплатить", "url:" + url)]])
 
@@ -400,29 +545,71 @@ class Agent:
             await asyncio.sleep(self.cfg.poll_seconds)
 
     async def tick(self) -> None:
+        # каждый платёж и возврат проверяем отдельно: ошибка по одному не останавливает остальные
         for p in self.store.pending_payments():
-            info = await self.mcp.get_payment(p["id"])
-            status = info.get("status")
-            if status == p["status"]:
-                await self._maybe_remind(p)
-                continue
-            self.store.update_payment(p["id"], status=status, payment_method_id=info.get("payment_method_id"))
-            self.store.log(p["estimate_id"], f"платёж {status}", "get_payment", {"id": p["id"], "сумма": rub_human(p["amount_kop"])})
-            if status == "succeeded":
-                await self._payment_done(p)
-
+            try:
+                await self._check_payment(p)
+            except Exception as e:  # noqa: BLE001
+                log.warning("get_payment %s: %s", p["id"], e)
         for r in self.store.pending_refunds():
-            info = await self.mcp.call("get_refund", {"id": r["id"]})
-            if info.get("status") != r["status"]:
-                self.store.update_refund(r["id"], status=info.get("status"))
-                self.store.log(r["estimate_id"], f"возврат {info.get('status')}", "get_refund", {"id": r["id"]})
-                if info.get("status") == "succeeded":
-                    await self._refund_done(r["id"])
+            try:
+                await self._check_refund(r)
+            except Exception as e:  # noqa: BLE001
+                log.warning("get_refund %s: %s", r["id"], e)
+
+    async def _check_payment(self, p) -> None:
+        info = await self.mcp.get_payment(p["id"])
+        status = info.get("status")
+        if status == p["status"]:
+            await self._maybe_remind(p)
+            return
+        self.store.update_payment(p["id"], status=status, payment_method_id=info.get("payment_method_id"))
+        self.store.log(p["estimate_id"], f"платёж {status}", "get_payment", {"id": p["id"], "сумма": rub_human(p["amount_kop"])})
+        if status == "succeeded":
+            await self._payment_done(p)
+        elif status == "canceled":
+            await self._payment_canceled(p)
+
+    async def _payment_canceled(self, p) -> None:
+        """Платёж не прошёл или ссылка истекла: изменение снова ждёт согласия, клиенту новая кнопка."""
+        est = self.store.estimate(p["estimate_id"])
+        if p["kind"] == "prepay":
+            await self.notify.staff(f"{est['id']}: предоплата {rub_human(p['amount_kop'])} не прошла (платёж отменён).")
+            return
+        ch = self.store.change(p["change_id"])
+        if p["replaced"] or not ch or ch["status"] != "paying":
+            return
+        self.store.update_change(ch["id"], status="sent")
+        amount = total(self.store.change_lines(ch["id"]))
+        await self.notify.staff(f"{est['id']}: доплата {rub_human(p['amount_kop'])} не прошла, клиенту отправлена новая кнопка.")
+        if est["client_chat_id"]:
+            await self.notify.client(est["client_chat_id"],
+                                     f"{est['pet']}: платёж {rub_human(p['amount_kop'])} не прошёл. Нажмите «Согласен», пришлю новую ссылку.",
+                                     [[(f"Согласен, {rub_human(amount)}", f"agree:{ch['id']}")]])
+
+    async def _check_refund(self, r) -> None:
+        info = await self.mcp.call("get_refund", {"id": r["id"]})
+        status = info.get("status")
+        if status == r["status"]:
+            return
+        self.store.update_refund(r["id"], status=status)
+        self.store.log(r["estimate_id"], f"возврат {status}", "get_refund", {"id": r["id"]})
+        if status == "succeeded":
+            await self._refund_done(r["id"])
+        elif status == "canceled":
+            ch = self.store.change(r["change_id"])
+            self.store.update_change(r["change_id"], status="needs_admin")
+            await self.notify.admin(f"{r['estimate_id']}: ЮKassa отменила возврат {rub_human(r['amount_kop'])}. Повторить?",
+                                    [[(f"Вернуть {rub_human(ch['approved_kop'] or r['amount_kop'])}", f"refund:{r['change_id']}"),
+                                      ("Не возвращать", f"cancel:{r['change_id']}")]])
 
     async def _maybe_remind(self, p) -> None:
         """Клиент не оплатил доплату: не больше reminders_max напоминаний с интервалом remind_seconds."""
         if p["kind"] != "extra" or p["replaced"] or p["reminders"] >= self.cfg.reminders_max:
             return
+        ch = self.store.change(p["change_id"]) if p["change_id"] else None
+        if not ch or ch["status"] != "paying":
+            return  # изменение оплачено другой ссылкой или отменено
         from datetime import datetime, timezone
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(p["created_at"])).total_seconds()
         if age < self.cfg.remind_seconds * (p["reminders"] + 1):
@@ -444,11 +631,32 @@ class Agent:
             if est["client_chat_id"]:
                 await self.notify.client(est["client_chat_id"], f"Предоплата {rub_human(p['amount_kop'])} получена, спасибо.")
             return
-        if p["replaced"]:
-            self.store.log(est["id"], "оплачена заменённая ссылка: возможна переплата")
-            await self.notify.admin(f"{est['id']}: клиент оплатил и старую ссылку на {rub_human(p['amount_kop'])}. Проверьте переплату.")
         ch = self.store.change(p["change_id"])
+        if ch["status"] == "cancelled":
+            self.store.log(est["id"], "оплачено отменённое изменение: нужен возврат", detail=p["id"])
+            await self.notify.admin(f"{est['id']}: клиент оплатил {rub_human(p['amount_kop'])} по отменённому изменению. "
+                                    "Нужен возврат этого платежа в личном кабинете ЮKassa.")
+            await self._check_receipts(est["id"], payment_id=p["id"])
+            return
+        if ch["status"] == "paid":
+            # изменение уже оплачено другой ссылкой: это переплата
+            self.store.log(est["id"], "вторая оплата одного изменения: переплата", detail=p["id"])
+            await self.notify.admin(f"{est['id']}: клиент оплатил ещё и вторую ссылку на {rub_human(p['amount_kop'])}. "
+                                    "Это переплата, верните её в личном кабинете ЮKassa.")
+            await self._check_receipts(est["id"], payment_id=p["id"])
+            return
+        if p["replaced"]:
+            self.store.log(est["id"], "клиент оплатил прежнюю ссылку", detail=p["id"])
+            await self.notify.admin(f"{est['id']}: клиент оплатил прежнюю ссылку на {rub_human(p['amount_kop'])}, "
+                                    "новая ссылка больше не нужна.")
         self.store.update_change(ch["id"], status="paid")
+        for other in self.store.payments(est["id"]):   # остальные ссылки этого изменения больше не нужны
+            if other["change_id"] == ch["id"] and other["id"] != p["id"] and other["status"] == "pending" and not other["replaced"]:
+                self.store.update_payment(other["id"], replaced=1)
+                self.store.log(est["id"], "ссылка помечена «заменена»: изменение уже оплачено", detail=other["id"])
+        if p["amount_kop"] >= total(self.store.change_lines(ch["id"], include_deferred=True)):
+            for ln in self.store.deferred_lines(ch["id"]):   # оплачено всё, ничего не отложено
+                self.store.set_deferred(ch["id"], ln.code, False)
         deferred = self.store.deferred_lines(ch["id"])
         note = ""
         if deferred:
@@ -479,7 +687,7 @@ class Agent:
         """Чек пробивается не сразу: сначала его нет или он pending. Проверяем ещё раз через минуту, до 3 раз."""
         try:
             items = await self.mcp.get_receipts(payment_id=payment_id, refund_id=refund_id)
-        except McpError as e:
+        except Exception as e:  # noqa: BLE001
             self.store.log(est_id, "чек не проверен", "get_receipts", str(e))
             return
         found = [(i.get("type"), i.get("status")) for i in items]
@@ -521,9 +729,12 @@ class Agent:
             ],
         }
 
+    @staticmethod
+    def _rows(lines: list[Line]) -> str:
+        return "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
+
     async def _explain(self, pet: str, lines: list[Line], kind: str, source: str = "") -> str:
-        rows = "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
-        table = f"{rows}\n\n<b>Доплата: {rub_human(total(lines))}</b>"
+        table = f"{self._rows(lines)}\n\n<b>Доплата: {rub_human(total(lines))}</b>"
         if self.brain:
             try:
                 text = await self.brain.explain_change(pet, lines, kind, source)
@@ -560,26 +771,34 @@ def numbers_ok(text: str, lines: list[Line]) -> bool:
     """Все суммы в тексте модели должны совпадать с посчитанными кодом."""
     import re
     allowed = {ln.total_kop // 100 for ln in lines} | {ln.price_kop // 100 for ln in lines} | {total(lines) // 100}
-    for m in re.finditer(r"(\d[\d  ]{2,})\s*(₽|руб)", text):
-        val = int(re.sub(r"\D", "", m.group(1)))
+    for m in re.finditer(r"(\d[\d  ]*)\s*(тыс\w*\.?\s*)?(₽|руб|р\.|р\b)", text):
+        val = int(re.sub(r"\D", "", m.group(1))) * (1000 if m.group(2) else 1)
         if val not in allowed:
             return False
     return True
 
 
-DEFER_RE = re.compile(r"потом|отлож\w*|не сейчас|позже|в следующий раз|следующ\w+ раз|в другой раз")
-AGREE_RE = re.compile(r"\b(согласен|согласна|ок|окей|давайте|оплачу|хорошо|да)\b")
-FILLER_RE = re.compile(r"\b(а|можно|давайте|пожалуйста|ли|это|мы|сами|купим|сделаем|зуб|зуба)\b")
+DEFER_RE = re.compile(r"потом|отлож\w*|не сейчас|позже|в следующий раз|следующ\w+ раз|в другой раз"
+                      r"|\bбез\b|не надо|не нужн\w*|не будем|не делайте|уберите")
+NEG_RE = re.compile(r"\bне\s+(?:соглас\w*|хоч\w*|готов\w*|буду)|\bнет\b|дорог|подума|отказ|не уверен")
+AGREE_RE = re.compile(r"\b(согласен|согласна|согласны|оплачу|ок|окей)\b")
+SOFT_AGREE_RE = re.compile(r"\b(да|давайте|хорошо|ладно|делайте)\b")
+FILLER_RE = re.compile(r"\b(а|можно|давайте|пожалуйста|ли|это|мы|сами|купим|сделаем|зуб|зуба|но|хорошо|да|нет)\b")
 
 
 def _intent_rules(text: str, lines: list[Line], prices: PriceList) -> dict:
+    """Запасной разбор ответа клиента без модели. Сомневаемся: это вопрос, а не согласие."""
     t = text.lower()
     if DEFER_RE.search(t):
         in_change = {ln.code for ln in lines}
-        # ищем позицию по словам клиента без слов про отсрочку
+        # ищем позицию по словам клиента без слов про отсрочку; «оплачу позже» позицию не называет
         what = FILLER_RE.sub(" ", DEFER_RE.sub(" ", t))
-        codes = [c.code for c in prices.candidates(what, limit=10) if c.code in in_change]
-        return {"intent": "defer", "codes": codes[:1]}
-    if AGREE_RE.search(t) and "?" not in t:
+        codes = [it.code for s, it in prices.scored(what, limit=10) if it.code in in_change and s >= 0.5]
+        if codes:
+            return {"intent": "defer", "codes": codes[:1]}
+        return {"intent": "question"}
+    if NEG_RE.search(t) or "?" in t:
+        return {"intent": "question"}
+    if AGREE_RE.search(t) or (SOFT_AGREE_RE.search(t) and len(t.split()) <= 3):
         return {"intent": "agree"}
     return {"intent": "question"}

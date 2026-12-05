@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -13,7 +14,7 @@ from gigachat import GigaChat
 from gigachat.models import Chat, Messages, MessagesRole
 
 from app.config import ROOT, ClinicConfig
-from app.parse import Parsed, ParsedItem, extract_minutes
+from app.parse import Parsed, ParsedItem, extract_minutes, extract_qty
 from app.pricing import Line, PriceList
 
 log = logging.getLogger(__name__)
@@ -72,7 +73,8 @@ def _json(text: str) -> dict | None:
 
 
 def _rows(lines: list[Line]) -> str:
-    return "\n".join(f"- {ln.code} | {ln.name} | {ln.qty} шт | {ln.total_kop // 100} ₽" for ln in lines)
+    # цена за единицу и итог строки: модель не должна делить и умножать сама
+    return "\n".join(f"- {ln.code} | {ln.name} | {ln.qty} × {ln.price_kop // 100} ₽ = {ln.total_kop // 100} ₽" for ln in lines)
 
 
 class GigaBrain:
@@ -88,7 +90,8 @@ class GigaBrain:
 
     async def _ask(self, prompt: str, temperature: float = 0.1) -> str:
         chat = Chat(messages=[Messages(role=MessagesRole.USER, content=prompt)], temperature=temperature)
-        r = await self.client.achat(chat)
+        # общий предел ожидания: если GigaChat завис, агент через 20 с работает по правилам
+        r = await asyncio.wait_for(self.client.achat(chat), 20)
         return r.choices[0].message.content.strip()
 
     async def parse_doctor(self, text: str, prices: PriceList) -> Parsed | None:
@@ -106,27 +109,34 @@ class GigaBrain:
             cands = [c.code for c in prices.candidates(phrase)] if phrase else []
             if code and code not in prices.items:
                 code = None  # модель выдумала код: спросим врача
+            conf = 0.9
+            raw_qty = it.get("qty")
             try:
-                qty = max(1, int(it.get("qty") or 1))
+                qty = int(raw_qty) if raw_qty is not None else 1
             except (TypeError, ValueError):
-                qty = 1
+                qty = 0
+            if qty < 1:   # модель дала непонятное количество: берём из слов и переспрашиваем
+                qty, conf = extract_qty(phrase), 0.5
             minutes = it.get("minutes") or extract_minutes(phrase)
             if code and prices.get(code).minutes_per_unit:
                 if not minutes:
                     code = None  # для наркоза по 15 минут нужно время: спросим врача
                 else:
                     qty = prices.qty_from_minutes(code, int(minutes))
-            items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=0.9 if code else 0.0,
+            items.append(ParsedItem(phrase=phrase, code=code, qty=qty, confidence=conf if code else 0.0,
                                     minutes=int(minutes) if minutes else None, candidates=cands))
         kind = "decrease" if data.get("kind") == "decrease" else "increase"
-        notes = [str(n) for n in data.get("notes") or []]
+        notes = data.get("notes") or []
+        notes = [notes] if isinstance(notes, str) else [str(n) for n in notes]
         return Parsed(kind=kind, items=items, notes=notes) if items else None
 
     async def client_intent(self, text: str, lines: list[Line]) -> dict | None:
         data = _json(await self._ask(INTENT_PROMPT.format(lines=_rows(lines), text=text, **self.words)))
         if not data or data.get("intent") not in ("agree", "defer", "question"):
             return None
-        codes = [str(c).upper() for c in data.get("codes") or [] if str(c).upper() in {ln.code for ln in lines}]
+        raw = data.get("codes") or []
+        raw = [raw] if isinstance(raw, str) else raw
+        codes = [str(c).upper() for c in raw if str(c).upper() in {ln.code for ln in lines}]
         return {"intent": data["intent"], "codes": codes}
 
     async def explain_change(self, pet: str, lines: list[Line], kind: str, source: str = "") -> str | None:

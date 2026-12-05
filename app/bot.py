@@ -51,6 +51,8 @@ class TgNotifier:
         return list(dict.fromkeys([*self.cfg.admin_chat_ids, *self.store.staff_chats()]))
 
     async def _send(self, chat_id: int, text: str, buttons: Buttons | None) -> None:
+        if len(text) > 4000:   # лимит Telegram 4096: длинное сообщение клиента обрезаем, а не теряем
+            text = re.sub(r"<[^>]*$", "", text[:3990]) + "…"
         try:
             await self.bot.send_message(chat_id, text, reply_markup=keyboard(buttons), disable_web_page_preview=True)
         except Exception as e:  # noqa: BLE001
@@ -91,7 +93,8 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         links = "\n".join(f"{e['id']}: t.me/{me.username}?start={e['id']}" for e in store.estimates())
         buttons = [[InlineKeyboardButton(text=f"{e['id']} {e['pet']}", callback_data=f"est:{e['id']}")]
                    for e in store.estimates()]
-        cur = store.chat(m.chat.id)["current_est"]
+        ch = store.chat(m.chat.id)
+        cur = ch["current_est"] if ch else None
         await m.answer(
             f"<b>{agent.cfg.name}</b>, чат персонала.\n{est_list()}\n\n"
             f"Текущая смета: <b>{cur or 'не выбрана'}</b>. Пишите изменения обычным текстом, например:\n"
@@ -105,13 +108,23 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
     @r.message(CommandStart(deep_link=True))
     async def start_client(m: Message, command: CommandObject) -> None:
         est_id = (command.args or "").upper()
-        if not store.estimate(est_id):
+        est = store.estimate(est_id)
+        if not est:
             await m.answer("Смета не найдена. Проверьте ссылку от клиники.")
             return
+        if est["client_chat_id"] and est["client_chat_id"] != m.chat.id:
+            # смету уже открыл другой чат: чужой номер сметы не даёт перехватить клиента
+            store.log(est_id, "смету пытались открыть из другого чата", detail=m.chat.id)
+            await m.answer("Эта смета уже открыта в другом чате. Если это ваша смета, обратитесь в клинику.")
+            await agent.notify.staff(f"{est_id}: смету пытались открыть из другого чата Telegram. "
+                                     "Если клиент сменил аккаунт, привяжите его заново через администратора.")
+            return
         store.set_client_chat(est_id, m.chat.id)
-        store.set_chat(m.chat.id, mode="client")
+        if not is_staff(m.chat.id):
+            store.set_chat(m.chat.id, mode="client")   # чат персонала (демо с одного аккаунта) остаётся персоналом
         store.log(est_id, "клиент открыл бота")
         await agent.send_prepay(est_id, m.chat.id)
+        await agent.resume_client(est_id)
 
     @r.message(CommandStart())
     async def start(m: Message) -> None:
@@ -137,6 +150,7 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         if not is_staff(m.chat.id):
             return
         seed(store, agent.prices, agent.cfg.demo)
+        store.set_chat(m.chat.id, staff=1, mode="staff")
         await staff_menu(m)
 
     @r.message(Command("est"))
@@ -228,8 +242,8 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
         media = m.voice or m.audio
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "voice.ogg"
-            await m.bot.download(media, destination=path)
             try:
+                await m.bot.download(media, destination=path)
                 said = await speech.transcribe(path)
             except Exception as e:  # noqa: BLE001
                 log.warning("whisper: %s", e)
@@ -246,8 +260,8 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
 
     async def handle_text(chat_id: int, text: str, voice: bool = False) -> None:
         ch = store.chat(chat_id)
-        if ch and ch["mode"] == "staff" and is_staff(chat_id):
-            est_id = _find_estimate(store, text, ch["current_est"])
+        if (ch is None or ch["mode"] == "staff") and is_staff(chat_id):
+            est_id = _find_estimate(store, text, ch["current_est"] if ch else None)
             if not est_id:
                 await agent.notify._send(chat_id, "По какой смете? Выберите в /staff или начните с номера сметы.", None)
                 return

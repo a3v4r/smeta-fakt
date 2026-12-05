@@ -223,3 +223,222 @@ def test_receipt_not_ready_is_not_reported_as_checked(env):
     run(agent._check_receipts("SF-0043", refund_id="ref-1"))
     steps = [r["step"] for r in store.events()]
     assert any("формируется" in s for s in steps) and not any(s == "чек пробит" for s in steps)
+
+
+# Регрессии: ошибки, найденные проверкой 6.12
+
+
+def test_cancelled_change_cannot_be_paid(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7, V020 1"))
+    run(agent.cancel(cid))
+    assert "отменила" in notify.last("client")[1]
+    run(agent.client_agree(cid, 111))
+    assert mcp.calls == []
+
+
+def test_cancel_after_paid_is_refused(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7, V020 1"))
+    run(agent.client_agree(cid, 111))
+    mcp.payments["pay-1"]["status"] = "succeeded"
+    run(agent.tick())
+    run(agent.cancel(cid))
+    assert store.change(cid)["status"] == "paid"
+    assert "отменить нельзя" in notify.last("staff")[1]
+
+
+def test_cancel_stops_reminders(env):
+    agent, store, mcp, notify = env
+    agent.cfg.remind_seconds = 0
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7, V020 1"))
+    run(agent.client_agree(cid, 111))
+    run(agent.cancel(cid))
+    n = len(notify.log)
+    run(agent.tick())
+    run(agent.tick())
+    assert not [m for m in notify.log[n:] if "напоминаем" in m[1]]
+
+
+def test_defer_button_after_payment_does_not_charge_twice(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V032 1, V031 1, V042 2, V070 7"))
+    run(agent.admin_approve(cid))
+    run(agent.client_text(111, "а резец можно потом?"))
+    run(agent.client_agree(cid, 111))
+    mcp.payments["pay-1"]["status"] = "succeeded"
+    run(agent.tick())
+    run(agent.doctor_defer(cid, "V031", True))
+    run(agent.client_agree(cid, 111))
+    assert mcp.calls == [("create_payment", "5130.00")]
+    assert store.change(cid)["status"] == "paid"
+
+
+@pytest.mark.parametrize("text", ["не согласен", "Нет, не согласна, дорого", "хорошо, подумаю",
+                                  "да ну, это дорого", "оплачу позже"])
+def test_client_refusal_is_not_consent(text):
+    from app.agent import _intent_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    lines = [prices.line(c, 1) for c in ("V032", "V031", "V042", "V070")]
+    assert _intent_rules(text, lines, prices)["intent"] != "agree"
+
+
+def test_client_without_item_defers_it():
+    from app.agent import _intent_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    lines = [prices.line(c, 1) for c in ("V032", "V031", "V042", "V070")]
+    assert _intent_rules("давайте без синулокса", lines, prices) == {"intent": "defer", "codes": ["V070"]}
+
+
+def test_mixed_message_asks_staff(env):
+    agent, store, mcp, notify = env
+    assert run(agent.on_doctor_text("SF-0042", "V070 7, V033 не делали")) is None
+    assert "двумя" in notify.last("staff")[1] and mcp.calls == []
+
+
+def test_collar_not_needed_is_refund_not_charge(env):
+    agent, store, mcp, notify = env
+    run(agent.on_doctor_text("SF-0043", "Воротник не нужен, свой принесли"))
+    assert "Вернуть 600 ₽" in notify.last("admin")[2][0][0][0]
+
+
+def test_nothing_left_to_refund(env):
+    agent, store, mcp, notify = env
+    mcp.refunds["old"] = {"id": "old", "status": "succeeded", "payment_id": "pre-43", "amount": {"value": "9500.00"}}
+    cid = run(agent.on_doctor_text("SF-0043", "Тимофею ЭКГ не делали"))
+    assert "вернуть нечего" in notify.last("admin")[1] and not notify.last("admin")[2]
+    run(agent.admin_refund(cid))
+    assert mcp.calls == []
+
+
+def test_refund_limited_to_estimate(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0043", "ЭКГ не делали"))
+    run(agent.admin_refund(cid))
+    run(agent.on_doctor_text("SF-0043", "ЭКГ не делали"))   # повторно: уже вернули
+    assert "нет в смете или уже вернули" in notify.last("staff")[1]
+    run(agent.on_doctor_text("SF-0043", "V051 не делали"))  # стерилизации в смете нет
+    assert mcp.calls == [("create_refund", "1300.00")]
+
+
+def test_payment_error_lets_client_retry(env):
+    agent, store, mcp, notify = env
+    from app.pay.mcp import McpError
+    real = mcp.create_payment
+
+    async def broken(*a, **k):
+        raise McpError("сеть")
+    mcp.create_payment = broken
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7, V020 1"))
+    run(agent.client_agree(cid, 111))
+    assert store.change(cid)["status"] == "sent"
+    mcp.create_payment = real
+    run(agent.client_agree(cid, 111))
+    assert mcp.calls == [("create_payment", "880.00")]
+
+
+def test_canceled_payment_gives_new_button(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V070 7, V020 1"))
+    run(agent.client_agree(cid, 111))
+    mcp.payments["pay-1"]["status"] = "canceled"
+    run(agent.tick())
+    assert store.change(cid)["status"] == "sent"
+    run(agent.client_agree(cid, 111))
+    assert len(mcp.calls) == 2
+
+
+def test_failed_poll_does_not_block_others(env):
+    agent, store, mcp, notify = env
+    store.add_payment({"id": "ghost", "status": "pending"}, "SF-0042", None, "prepay", 100)
+    cid = run(agent.on_doctor_text("SF-0043", "Тимофею ЭКГ не делали, биохимию тоже, воротник не нужен"))
+    run(agent.admin_refund(cid))
+    mcp.refunds["ref-1"]["status"] = "succeeded"
+    run(agent.tick())   # get_payment("ghost") падает KeyError, возврат всё равно проверен
+    assert store.change(cid)["status"] == "refunded"
+
+
+def test_paid_old_link_stops_reminders_for_new(env):
+    agent, store, mcp, notify = env
+    agent.cfg.remind_seconds = 0
+    cid = run(agent.on_doctor_text("SF-0042", "V032 1, V031 1, V042 2, V070 7"))
+    run(agent.admin_approve(cid))
+    run(agent.client_text(111, "а резец можно потом?"))
+    run(agent.client_agree(cid, 111))              # pay-1 на 5 130
+    store.update_change(cid, status="disputed")    # врач ещё думает, клиент ждёт
+    run(agent.doctor_defer(cid, "V031", True))
+    run(agent.client_agree(cid, 111))              # pay-2 на 4 430, pay-1 заменена
+    mcp.payments["pay-1"]["status"] = "succeeded"
+    n = len(notify.log)
+    run(agent.tick())
+    run(agent.tick())
+    assert not [m for m in notify.log[n:] if "напоминаем" in m[1]]
+    assert "Отложено" not in notify.last("staff")[1]
+
+
+def test_defer_offer_shows_real_amounts(env):
+    agent, store, mcp, notify = env
+    cid = run(agent.on_doctor_text("SF-0042", "V031 2, V032 1"))
+    run(agent.admin_approve(cid))
+    run(agent.client_text(111, "резец потом"))
+    run(agent.doctor_defer(cid, "V031", True))
+    assert "вместо 1 400 ₽" in notify.last("client")[1]
+
+
+def test_parts_quantity_goes_to_part():
+    from app.parse import ParsedItem, Parsed
+    cfg = load_clinic(ROOT / "clinics" / "auto" / "config.yaml")
+    prices = PriceList.load(cfg.price_file)
+    agent = Agent(cfg, prices, None, None, None)
+    p = Parsed("increase", [ParsedItem("три свечи", "A040", 3, 0.8)])
+    agent._add_bundles(p)
+    assert [(i.code, i.qty) for i in p.items] == [("A040", 1), ("A041", 3)]
+
+
+def test_llm_and_rules_disagree_on_qty_asks_doctor(env):
+    agent, store, mcp, notify = env
+
+    class Brain:
+        async def parse_doctor(self, text, prices):
+            from app.parse import Parsed, ParsedItem
+            return Parsed("increase", [ParsedItem("синулокс", "V070", 12, 0.9)])
+
+        async def explain_change(self, *a):
+            return None
+    agent.brain = Brain()
+    parsed, mode = run(agent._parse("SF-0042", "синулокс 7 таблеток"))
+    assert parsed.unsure and "количеств" in mode
+
+
+def test_demo_reseed_resets_runs(tmp_path):
+    from app.seed import seed
+    cfg = load_clinic(ROOT / "clinics" / "vet" / "config.yaml")
+    prices = PriceList.load(cfg.price_file)
+    store = Store(tmp_path / "d.db")
+    seed(store, prices, cfg.demo)
+    store.add_payment({"id": "p1", "status": "succeeded"}, cfg.demo[0].id, None, "prepay", 100)
+    seed(store, prices, cfg.demo)
+    assert store.prepay(cfg.demo[0].id) is None and store.stats()["mcp_calls"] == 0
+
+
+def test_numbers_check_catches_rubles_without_sign():
+    from app.agent import numbers_ok
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    lines = [prices.line("V042", 2)]
+    assert not numbers_ok("Это стоит 1500 р.", lines)
+    assert not numbers_ok("около 2 тыс. ₽", lines)
+    assert numbers_ok("всего 1 600 ₽", lines)
+
+
+@pytest.mark.parametrize("text,code,qty", [
+    ("синулокс двадцать восемь таблеток", "V070", 28),
+    ("наркоз ещё на сорок пять минут", "V042", 3),
+    ("наркоз продлили на полтора часа", "V042", 6),
+    ("удалили два моляра", "V032", 2),
+    ("стационар двое суток", "V060", 2),
+])
+def test_numerals(text, code, qty):
+    from app.parse import parse_rules
+    prices = PriceList.load(ROOT / "clinics" / "vet" / "price.csv")
+    p = parse_rules(text, prices)
+    assert [(i.code, i.qty) for i in p.items] == [(code, qty)]

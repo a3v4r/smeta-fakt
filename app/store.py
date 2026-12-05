@@ -160,6 +160,24 @@ class Store:
             "SELECT * FROM changes WHERE estimate_id=? ORDER BY id DESC", (est_id,)
         ).fetchone()
 
+    def changes(self, est_id: str) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM changes WHERE estimate_id=? ORDER BY id", (est_id,)).fetchall()
+
+    def open_change(self, est_id: str, statuses: tuple[str, ...]) -> sqlite3.Row | None:
+        """Последнее изменение, которое ждёт ответа клиента (а не просто последнее по номеру)."""
+        marks = ",".join("?" * len(statuses))
+        return self.db.execute(
+            f"SELECT * FROM changes WHERE estimate_id=? AND status IN ({marks}) ORDER BY id DESC",
+            (est_id, *statuses),
+        ).fetchone()
+
+    def reset_estimate(self, est_id: str) -> None:
+        """Для повторного демо: убрать изменения, платежи, возвраты и журнал сметы."""
+        self.db.execute("DELETE FROM change_items WHERE change_id IN (SELECT id FROM changes WHERE estimate_id=?)", (est_id,))
+        for table in ("changes", "payments", "refunds", "events"):
+            self.db.execute(f"DELETE FROM {table} WHERE estimate_id=?", (est_id,))
+        self.db.commit()
+
     # Платежи и возвраты
 
     def add_payment(self, p: dict, est_id: str, change_id: int | None, kind: str, amount_kop: int) -> None:
@@ -224,7 +242,7 @@ class Store:
             "extra_paid_kop": q("SELECT SUM(amount_kop) FROM payments WHERE kind='extra' AND status='succeeded'"),
             "extra_sent": q("SELECT COUNT(*) FROM payments WHERE kind='extra' AND replaced=0"),
             "refunds_kop": q("SELECT SUM(amount_kop) FROM refunds WHERE status='succeeded'"),
-            "refunds": q("SELECT COUNT(*) FROM refunds"),
+            "refunds": q("SELECT COUNT(*) FROM refunds WHERE status='succeeded'"),
             "mcp_calls": q("SELECT COUNT(*) FROM events WHERE tool<>''"),
             "human_clicks": q("SELECT COUNT(*) FROM events WHERE step LIKE 'человек:%'"),
         }

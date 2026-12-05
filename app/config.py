@@ -75,9 +75,12 @@ class ClinicConfig:
 
 def load_secrets() -> Secrets:
     load_dotenv(ROOT / ".env")
+    token = os.getenv("YOOKASSA_MCP_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Заполните YOOKASSA_MCP_TOKEN в .env (шаблон: .env.example)")
     return Secrets(
         mcp_url=os.getenv("YOOKASSA_MCP_URL", "https://mcp.yookassa.ru/hackathon"),
-        mcp_token=os.environ["YOOKASSA_MCP_TOKEN"],
+        mcp_token=token,
         shop_id=os.getenv("YOOKASSA_SHOP_ID", ""),
         bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
         gigachat_key=os.getenv("GIGACHAT_AUTH_KEY", ""),
