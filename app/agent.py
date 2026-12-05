@@ -377,7 +377,7 @@ class Agent:
         self.store.log(est["id"], f"напоминание клиенту {p['reminders'] + 1} из {self.cfg.reminders_max}")
         if est["client_chat_id"]:
             await self.notify.client(est["client_chat_id"],
-                                     f"Напоминаем про доплату {rub_human(p['amount_kop'])} по {est['pet']}.",
+                                     f"{est['pet']}: напоминаем про доплату {rub_human(p['amount_kop'])}.",
                                      [[("Оплатить", "url:" + p["url"])]] if p["url"] else None)
         if p["reminders"] + 1 >= self.cfg.reminders_max:
             await self.notify.admin(f"{est['id']}: клиент не оплатил доплату после {self.cfg.reminders_max} напоминаний. Позвоните ему.")
