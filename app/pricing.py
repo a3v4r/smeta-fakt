@@ -79,6 +79,9 @@ class PriceList:
 
     def candidates(self, phrase: str, limit: int = 5) -> list[PriceItem]:
         """Кандидаты для фразы врача: по названию и синонимам. Модель выбирает только из них."""
+        return [it for _, it in self.scored(phrase, limit)]
+
+    def scored(self, phrase: str, limit: int = 5) -> list[tuple[float, PriceItem]]:
         p = _norm(phrase)
         scored: list[tuple[float, PriceItem]] = []
         for it in self.items.values():
@@ -93,7 +96,7 @@ class PriceList:
                 best = max(best, _word_overlap(p, n))
             scored.append((best, it))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [it for s, it in scored[:limit] if s > 0.3]
+        return [(s, it) for s, it in scored[:limit] if s > 0.3]
 
 
 def total(lines: list[Line]) -> int:
