@@ -35,7 +35,7 @@ class Notifier(Protocol):
 class Brain(Protocol):
     """Языковая модель. Если её нет или она ошиблась, агент работает по правилам."""
     async def parse_doctor(self, text: str, prices: PriceList) -> Parsed | None: ...
-    async def explain_change(self, pet: str, lines: list[Line], kind: str) -> str | None: ...
+    async def explain_change(self, pet: str, lines: list[Line], kind: str, source: str = "") -> str | None: ...
     async def client_intent(self, text: str, lines: list[Line]) -> dict | None: ...
     async def answer_question(self, text: str, pet: str, lines: list[Line]) -> str | None: ...
 
@@ -57,18 +57,7 @@ class Agent:
             await self.notify.staff(f"Смета {est_id} не найдена.")
             return None
         self.store.log(est_id, "врач прислал изменения", detail=text)
-        parsed = parse_codes(text, self.prices)
-        mode = "коды"
-        if not parsed and self.brain:
-            try:
-                parsed = await self.brain.parse_doctor(text, self.prices)
-                mode = "GigaChat"
-            except Exception as e:  # noqa: BLE001
-                log.warning("LLM parse failed: %s", e)
-                parsed = None
-        if not parsed:
-            parsed = parse_rules(text, self.prices)
-            mode = "правила (запасной режим)" if self.brain else "правила"
+        parsed, mode = await self._parse(est_id, text)
         self.store.log(est_id, f"сопоставление с прайсом: {mode}",
                        detail=[(i.phrase, i.code, i.qty, round(i.confidence, 2)) for i in parsed.items])
 
@@ -107,6 +96,32 @@ class Agent:
                                     [[("Отправить клиенту", f"approve:{cid}"), ("Отклонить", f"cancel:{cid}")]])
         return cid
 
+    async def _parse(self, est_id: str, text: str) -> tuple[Parsed, str]:
+        """Два независимых разбора: правила и GigaChat. Расходятся: берём тот, где все позиции найдены уверенно."""
+        direct = parse_codes(text, self.prices)
+        if direct:
+            return direct, "коды"
+        rules = parse_rules(text, self.prices)
+        if not self.brain:
+            return rules, "правила"
+        try:
+            llm = await self.brain.parse_doctor(text, self.prices)
+        except Exception as e:  # noqa: BLE001
+            log.warning("LLM parse failed: %s", e)
+            llm = None
+        if not llm:
+            return rules, "правила (GigaChat не ответил)"
+        sig = lambda p: sorted((i.code, i.qty) for i in p.items if i.code)  # noqa: E731
+        if sig(llm) == sig(rules) or not rules.items:
+            return llm, "GigaChat, правила согласны"
+        self.store.log(est_id, "разборы GigaChat и правил разошлись",
+                       detail={"GigaChat": sig(llm), "правила": sig(rules)})
+        if not llm.unsure and rules.unsure:
+            return llm, "GigaChat (правила не уверены)"
+        if not rules.unsure:
+            return rules, "правила (GigaChat разошёлся)"
+        return llm, "GigaChat, есть вопросы врачу"
+
     async def admin_approve(self, cid: int, who: str = "администратор") -> None:
         ch = self.store.change(cid)
         if ch["status"] != "needs_admin":
@@ -130,7 +145,7 @@ class Agent:
         if not est["client_chat_id"]:
             await self.notify.staff(f"Клиент по {est['id']} ещё не подключил бота: ссылка /start {est['id']}")
             return
-        text = await self._explain(est["pet"], lines, "increase")
+        text = await self._explain(est["pet"], lines, "increase", ch["source_text"] or "")
         self.store.update_change(cid, status="sent")
         self.store.log(est["id"], "объяснение отправлено клиенту")
         await self.notify.client(est["client_chat_id"], text, [
@@ -225,6 +240,10 @@ class Agent:
             if self.brain:
                 try:
                     answer = await self.brain.answer_question(text, est["pet"], lines)
+                    if answer and not numbers_ok(answer, lines):
+                        log.warning("LLM answer rejected by number check")
+                        answer = None
+                    answer = html.escape(answer) if answer else None
                 except Exception as e:  # noqa: BLE001
                     log.warning("LLM answer failed: %s", e)
             answer = answer or "Передал вопрос врачу, он ответит в этом чате."
@@ -452,18 +471,20 @@ class Agent:
             ],
         }
 
-    async def _explain(self, pet: str, lines: list[Line], kind: str) -> str:
+    async def _explain(self, pet: str, lines: list[Line], kind: str, source: str = "") -> str:
+        rows = "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
+        table = f"{rows}\n\n<b>Доплата: {rub_human(total(lines))}</b>"
         if self.brain:
             try:
-                text = await self.brain.explain_change(pet, lines, kind)
-                if text and numbers_ok(text, lines):
-                    return text
+                text = await self.brain.explain_change(pet, lines, kind, source)
+                # модель пишет только «зачем», цены и суммы добавляет код
+                if text and numbers_ok(text, lines) and not re.search(r"\d{3,}", text):
+                    return f"Здравствуйте! {html.escape(text)}\n\n{table}"
                 log.warning("LLM explanation rejected by number check")
             except Exception as e:  # noqa: BLE001
                 log.warning("LLM explain failed: %s", e)
-        rows = "\n".join(f"• {ln.name}" + (f" × {ln.qty}" if ln.qty > 1 else "") + f": {rub_human(ln.total_kop)}" for ln in lines)
-        return (f"Здравствуйте! {pet}: по ходу работы врач добавил:\n{rows}\n\n"
-                f"<b>Доплата: {rub_human(total(lines))}</b>\nЕсли есть вопросы, нажмите «Задать вопрос».")
+        return (f"Здравствуйте! {pet}: по ходу работы врач добавил:\n{table}\n"
+                "Если есть вопросы, нажмите «Задать вопрос».")
 
     def _table(self, lines: list[Line], phrases: list[str]) -> str:
         return "\n".join(

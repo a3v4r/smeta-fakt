@@ -150,3 +150,26 @@ def test_client_intent_rules(text, intent, code):
     assert r["intent"] == intent
     if code:
         assert r["codes"] == [code]
+
+
+class FakeBrain:
+    """Модель, которая теряет позицию: агент должен заметить расхождение с правилами."""
+
+    def __init__(self, codes):
+        self.codes = codes
+
+    async def parse_doctor(self, text, prices):
+        from app.parse import Parsed, ParsedItem
+        return Parsed("decrease", [ParsedItem(c, c, 1, 0.9) for c in self.codes], notes=["воротник не нужен"])
+
+    async def explain_change(self, *a):
+        return None
+
+
+def test_llm_disagreement_prefers_sure_rules(env):
+    agent, store, mcp, notify = env
+    agent.brain = FakeBrain(["V016", "V011"])
+    text = "Тимофею ЭКГ не делали, биохимию тоже, хозяин принёс свежие анализы. Воротник не нужен, свой принесли."
+    parsed, mode = run(agent._parse("SF-0043", text))
+    assert sorted(i.code for i in parsed.items) == ["V011", "V016", "V062"]
+    assert "правила" in mode

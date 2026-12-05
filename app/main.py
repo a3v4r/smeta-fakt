@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 
 from aiogram import Bot, Dispatcher
@@ -33,12 +34,16 @@ async def main() -> None:
     store.listeners.append(print_event)
     mcp = YooKassaMcp(secrets.mcp_url, secrets.mcp_token)
     bot = Bot(secrets.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    agent = Agent(cfg, prices, store, mcp, TgNotifier(bot, store, cfg))
+    brain = None
+    if secrets.gigachat_key:
+        from app.llm import GigaBrain
+        brain = GigaBrain(secrets.gigachat_key, model=os.getenv("GIGACHAT_MODEL", "GigaChat-2-Pro"))
+    agent = Agent(cfg, prices, store, mcp, TgNotifier(bot, store, cfg), brain)
 
     dp = Dispatcher()
     dp.include_router(build_router(agent, store))
     watcher = asyncio.create_task(agent.watch_forever())
-    print(f"{cfg.name}: {len(prices.items)} позиций в прайсе, порог {cfg.auto_limit_rub} ₽. Журнал агента:", flush=True)
+    print(f"{cfg.name}: {len(prices.items)} позиций в прайсе, порог {cfg.auto_limit_rub} ₽, ИИ: {brain.model if brain else 'нет, правила'}. Журнал агента:", flush=True)
     try:
         await dp.start_polling(bot)
     finally:
