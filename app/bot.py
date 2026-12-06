@@ -164,8 +164,9 @@ def build_router(agent: Agent, store: Store, speech=None) -> Router:
             return
         for task in list(agent._tasks):   # отложенные проверки старого прогона не должны трогать новые сметы
             task.cancel()
-        seed(store, agent.prices, agent.cfg.demo)
-        store.set_chat(m.chat.id, staff=1, mode="staff")
+        ids = seed(store, agent.prices, agent.cfg.demo)
+        # новый прогон начинается с первой демо-сметы, а не с той, что осталась выбранной от прошлого
+        store.set_chat(m.chat.id, staff=1, mode="staff", current_est=ids[0] if ids else None)
         await staff_menu(m)
 
     @r.message(Command("est"))
