@@ -94,7 +94,7 @@ class YooKassaMcp:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "smeta-fakt", "version": "0.1"},
+                "clientInfo": {"name": "smetchik", "version": "0.1"},
             },
         )
         await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
